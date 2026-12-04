@@ -1,0 +1,6 @@
+# Development and Radio Lab extras; the app itself needs only Python 3.13 and pyserial.
+pyserial
+pytest
+flake8
+# lab/watch.py (python -m walkie_programmer.cli watch) films the walkie's screen during a probe
+opencv-python>=4.8

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Walkie Programmer</string>
+    <string name="header_title">WALKIE PROGRAMMER</string>
+    <string name="header_subtitle">//  serial radio cloning, editing and lab</string>
+</resources>

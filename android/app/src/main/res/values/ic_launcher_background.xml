@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- the black of the badge's ring: a launcher that shows a rounded square shows black corners, never white -->
+    <color name="ic_launcher_background">#080808</color>
+</resources>

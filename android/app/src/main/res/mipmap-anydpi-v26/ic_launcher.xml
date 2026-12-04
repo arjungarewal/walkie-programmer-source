@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The launcher icon on Android 8 and later: the MudddMafia badge with WALKIE PROGRAMMER on it (packaging/make_icon.py),
+     on white, masked by the launcher. Android 7 uses the plain mipmap-*dpi/ic_launcher.png. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>

@@ -1,0 +1,21 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+backups/
+logs/
+exports/
+dist/
+build/
+*.egg-info/
+# Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/*.iml
+android/app/*.iml
+android/captures/
+*.keystore
+*.jks
+.superpowers/

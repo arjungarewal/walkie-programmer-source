@@ -1,0 +1,133 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- USB host (OTG) is what the programming cable needs; not required so the app still installs and can
+         explain the problem on phones without it. -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <!-- Bluetooth LE ("Wireless CPS" radios), optional in the same way. Android 12+: scan and connect, asked when the
+         user taps "Use Bluetooth instead"; the scan never derives a location. Android 11 and older: the legacy pair
+         plus fine location, which those versions require for a scan. -->
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" tools:targetApi="s"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30"/>
+    <!-- CHIRP library updates: chirpmyradio.com, api.github.com, codeload.github.com -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:name=".WalkieApplication"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Walkie">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode|screenLayout|smallestScreenSize|density"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Offer this app when a known USB-serial cable is plugged in -->
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/device_filter" />
+            <!-- A shared radio (.walkie, spec 5.13) opened from a file manager or a download, by its MIME type
+                 (SafFiles.WALKIE_MIME) ... content:// only: file:// paths are never read (MainActivity.receive) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="application/x-walkie-radio" />
+            </intent-filter>
+            <!-- SEND carries its stream as an extra and no data URI, so a filter with a scheme would never match it;
+                 MainActivity.receive refuses any stream that is not content:// -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/x-walkie-radio" />
+            </intent-filter>
+            <!-- ... or by its extension when the sender only says octet-stream -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:pathPattern=".*\\.walkie" />
+                <data android:pathPattern=".*\\..*\\.walkie" />
+                <data android:pathPattern=".*\\..*\\..*\\.walkie" />
+            </intent-filter>
+            <!-- A channel plan (.walkieplan): the same three ways, plus the MIME types chat apps give JSON-looking
+                 files (application/json, text/plain), accepted by extension only. content:// only, no BROWSABLE -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="application/x-walkie-plan" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/x-walkie-plan" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:pathPattern=".*\\.walkieplan" />
+                <data android:pathPattern=".*\\..*\\.walkieplan" />
+                <data android:pathPattern=".*\\..*\\..*\\.walkieplan" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:mimeType="application/json" />
+                <data android:pathPattern=".*\\.walkieplan" />
+                <data android:pathPattern=".*\\..*\\.walkieplan" />
+                <data android:pathPattern=".*\\..*\\..*\\.walkieplan" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:mimeType="text/plain" />
+                <data android:pathPattern=".*\\.walkieplan" />
+                <data android:pathPattern=".*\\..*\\.walkieplan" />
+                <data android:pathPattern=".*\\..*\\..*\\.walkieplan" />
+            </intent-filter>
+        </activity>
+
+        <!-- CHIRP self-check in a fresh Python interpreter: its own process, exits when done -->
+        <service
+            android:name=".chirp.SelfCheckService"
+            android:exported="false"
+            android:process=":chirpcheck" />
+
+        <!-- Share sheet for backups, logs, exports and traces -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+</manifest>

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Window chrome only; everything visible is drawn by Compose with ui/theme/WalkieTheme. -->
+    <style name="Theme.Walkie" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0b0f14</item>
+        <item name="android:statusBarColor">#0b0f14</item>
+        <item name="android:navigationBarColor">#0b0f14</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

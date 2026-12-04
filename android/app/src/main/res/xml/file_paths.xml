@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Files the app may hand to other apps through the share sheet: its own data folders only. -->
+<paths>
+    <files-path name="walkie" path="walkie/" />
+    <cache-path name="export" path="export/" />
+</paths>

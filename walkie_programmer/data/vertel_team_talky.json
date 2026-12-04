@@ -1,0 +1,146 @@
+{
+  "radio": "Vertel Team Talky (Kydera KD-320)",
+  "note": "Fixed-channel radio; table discovered on air with a Baofeng UV-5R Mini as the listener. frequency_hz is confirmed when the Mini's scan stopped on it; tone is confirmed by the Mini's tone scan or a two-way test call.",
+  "pmr446_hz": [
+    446006250,
+    446018750,
+    446031250,
+    446043750,
+    446056250,
+    446068750,
+    446081250,
+    446093750,
+    446106250,
+    446118750,
+    446131250,
+    446143750,
+    446156250,
+    446168750,
+    446181250,
+    446193750
+  ],
+  "channels": {
+    "37": {
+      "frequency_hz": 446043750,
+      "pmr_channel": 4,
+      "tone_type": "dcs",
+      "tone": null,
+      "status": "frequency confirmed 2026-11-27; tone pending"
+    },
+    "1": {
+      "frequency_hz": 446000000,
+      "pmr_channel": null,
+      "tone_type": "ctcss",
+      "tone": "82.5",
+      "status": "confirmed two-way 2026-11-27"
+    },
+    "2": {
+      "frequency_hz": 446018750,
+      "pmr_channel": 2,
+      "tone_type": "dcs",
+      "tone": "D047N",
+      "status": "confirmed two-way 2026-11-27 (Mini on 446.01875 DCS 047N)"
+    },
+    "3": {
+      "frequency_hz": 446031250,
+      "pmr_channel": 3,
+      "tone_type": "ctcss",
+      "tone": "110.9",
+      "status": "confirmed two-way 2026-11-27"
+    },
+    "4": {
+      "frequency_hz": 446043750,
+      "pmr_channel": 4,
+      "tone_type": "dcs",
+      "tone": "D074N",
+      "status": "confirmed two-way 2026-11-27"
+    },
+    "5": {
+      "frequency_hz": 446056250,
+      "pmr_channel": 5,
+      "tone_type": "ctcss",
+      "tone": "103.5",
+      "status": "confirmed two-way 2026-11-27"
+    },
+    "6": {
+      "frequency_hz": 446068750,
+      "pmr_channel": 6,
+      "tone_type": "dcs",
+      "tone": "D132N",
+      "status": "confirmed two-way 2026-11-27"
+    },
+    "7": {
+      "frequency_hz": 446081250,
+      "pmr_channel": 7,
+      "tone_type": "ctcss",
+      "tone": "94.8",
+      "status": "confirmed two-way 2026-11-27"
+    },
+    "8": {
+      "frequency_hz": 446093750,
+      "pmr_channel": 8,
+      "tone_type": "dcs",
+      "tone": "D134N",
+      "status": "confirmed two-way 2026-11-27"
+    },
+    "9": {
+      "frequency_hz": 446106250,
+      "pmr_channel": 9,
+      "tone_type": "ctcss",
+      "tone": "79.7",
+      "status": "matched by tone squelch 2026-11-27"
+    },
+    "10": {
+      "frequency_hz": 446118750,
+      "pmr_channel": 10,
+      "tone_type": "dcs",
+      "tone": "D053N",
+      "status": "matched by tone squelch 2026-11-27"
+    },
+    "11": {
+      "frequency_hz": 446131250,
+      "pmr_channel": 11,
+      "tone_type": "ctcss",
+      "tone": "107.2",
+      "status": "matched by tone squelch 2026-11-27"
+    },
+    "12": {
+      "frequency_hz": 446143750,
+      "pmr_channel": 12,
+      "tone_type": "dcs",
+      "tone": "D116N",
+      "status": "matched by tone squelch 2026-11-27"
+    },
+    "13": {
+      "frequency_hz": 446156250,
+      "pmr_channel": 13,
+      "tone_type": "ctcss",
+      "tone": "114.8",
+      "status": "matched by tone squelch 2026-11-27"
+    },
+    "14": {
+      "frequency_hz": 446168750,
+      "pmr_channel": 14,
+      "tone_type": "dcs",
+      "tone": "D152N",
+      "status": "matched by tone squelch 2026-11-27"
+    },
+    "15": {
+      "frequency_hz": 446181250,
+      "pmr_channel": 15,
+      "tone_type": "ctcss",
+      "tone": "151.4",
+      "status": "matched by tone squelch 2026-11-27"
+    },
+    "16": {
+      "frequency_hz": 446193750,
+      "pmr_channel": 16,
+      "tone_type": "dcs",
+      "tone": "D172N",
+      "status": "matched by tone squelch 2026-11-27"
+    }
+  },
+  "layout_note": "User read the display: ch 1-16 alternate CT (odd) / DT (even); ch 17-99 all DT. Ch 1-16 = PMR446 ch 1-16 in order (Mini scan). Ch 37 = PMR ch 4.",
+  "pattern_hypothesis": "REJECTED: ch 5 = 103.5 (predicted 146.2), ch 6 = D132N (predicted D134N). No formula; each channel measured.",
+  "scope_note": "Channels 1-16 all measured; 17-99 not needed."
+}

@@ -1,64 +1,90 @@
 # Walkie Programmer
 
-A small, extensible radio programmer. Each radio is one driver file; the core,
-the CHIRP CSV/IMG bridge and the desktop window are shared.
+Walkie Programmer reads, edits, copies and backs up the channels of handheld two-way radios, from an Android phone or a Windows PC.
 
-Shipped drivers, both verified on real hardware:
+![The Windows app: your radios on the left, one radio's channels on the right](docs/windows.png)
+
+## Download
+
+Get both from the [latest release](https://github.com/arjungarewal/walkie-programmer-source/releases/latest).
+
+| | File | Needs |
+| --- | --- | --- |
+| Android | `WalkieProgrammer-android-<version>.apk` | Android 7 or newer, and a USB programming cable with an OTG adapter, or a radio with Bluetooth |
+| Windows | `WalkieProgrammer-windows-<version>.zip` | Windows 10 or 11, 64-bit, and a USB programming cable, or a radio with Bluetooth |
+
+### Android
+
+1. Download the `.apk` on the phone and open it. Android asks once to allow installing from your browser or file app.
+2. Turn the radio on, plug the programming cable into the radio and the phone, and open the app.
+3. Tap **Read from radio**.
+
+The app is not on the Play Store yet. How the Android app is built is in [docs/ANDROID.md](docs/ANDROID.md).
+
+### Windows
+
+1. Download the `.zip`. Right-click it, choose Properties, tick **Unblock** if it is there, and press OK.
+2. Unzip it anywhere and double-click `WalkieProgrammer.cmd`. Nothing is installed and no Python is needed.
+3. Turn the radio on, plug in the programming cable and press **Read from radio**.
+
+`Create desktop shortcut.bat` adds a Desktop shortcut. Your backups and logs stay inside the unzipped folder.
+If Windows does not see the cable, install the driver for its chip (most cables use the CH340).
+
+Why a folder and not a single `.exe`: Windows 11's Smart App Control blocks unsigned programs, and this project
+has no code-signing certificate. The folder runs on python.org's own signed Python.
+
+## Using it
+
+Both apps work the same way and use the same words.
+
+1. **Read from radio** finds the radio, backs it up, then asks which of your radios it is (or asks for a name the
+   first time). Nothing has to be picked beforehand. "Can't find your radio? Choose the model" is the fallback.
+2. Each radio you read is kept by name with its own backups. Reading it again adds a backup only if something changed.
+3. On the radio's page, tap or click a channel to edit it. **Select** picks several channels for **Bulk edit**,
+   **Move** or **Clear**. Dragging a channel moves it.
+4. **Copy channels to** copies to another of your radios and shows what lands where first. Digital GMSK channels
+   become plain analog FM on radios without digital.
+5. **Load a plan** puts a channel plan on the radio. A plan is a named set of channels that fits any model. Three
+   are built in: Group plan, PMR446 channels 1-16 and Vertel Team Talky.
+6. **Write to <name>** backs the radio up, writes, then reads it back to check. If the read-back differs,
+   **Restore previous backup** undoes it.
+7. A radio can be shared as a `.walkie` file and a plan as a `.walkieplan` file. The other app opens them.
+
+Bluetooth: a radio with Wireless CPS (the Baofeng UV-5R Mini) needs no cable. On the radio set
+Menu > Wireless CPS > ON, choose **Use Bluetooth instead** in the app and pick the radio under Radios nearby.
+
+Programming a radio changes how it transmits. You are responsible for using frequencies, power and tones that
+are legal where you are.
+
+## Radios
+
+Two drivers are this project's own. Both radios below are verified on real hardware.
 
 | Radio | CHIRP name | Notes |
 | --- | --- | --- |
-| Baofeng BF-888SD (GMSK "digital" 16-ch UHF) | none (unsupported by CHIRP) | password-locked; this tool knows the factory dealer password |
-| Baofeng M-13 Pro | "5RM" / "UV-5RM Plus" | 1000 channels, names, 115200 baud |
+| Baofeng BF-888SD (GMSK "digital" 16-channel UHF) | none (unsupported by CHIRP) | password-locked, and the app knows the factory dealer passwords. The same driver covers its relatives BF-V12D, BF-T20D and W31D |
+| Baofeng M-13 Pro | "5RM" / "UV-5RM Plus" | 1000 channels, names |
 
-Plus, through the embedded CHIRP driver library, every clone-mode radio CHIRP
-supports (about 530 models from 60 vendors). They appear as
-"CHIRP: <vendor> <model>" in the Radio picker and get the same grid, bulk edit,
-copy and verified write. CHIRP's own experimental warnings are shown before use.
+Every clone-mode radio that [CHIRP](https://github.com/kk7ds/chirp) supports works through the embedded CHIRP
+driver library, about 530 models from 60 vendors. CHIRP's own experimental warnings are shown before a write.
+For a radio nothing supports yet, the Lab can probe it and build a driver from a recorded session.
 
-Radios are named: each physical radio you read gets a name (for example "Kitchen BF-V12D"), and its backups are kept in its own history, so an identical read adds no new backup file while a changed one does. A radio can be shared as a `.walkie` file, and the receiving app imports it as a new radio; "Find saved radios" scans a folder for such files saved elsewhere. This is in the shared core; the Android app works this way now (Radios, Files and Advanced, see docs/ANDROID.md), and the Windows app follows in the next stage of the radio-first redesign.
+## Run from source
 
-Channel plans are named channel lists you load onto any radio, whatever its model (three come built in: Group plan, PMR446 channels 1-16 and Vertel Team Talky). On Android (0.4.0) a radio's page offers the Group plan after the first read and has "Load a plan" with a preview before anything changes; Files > Channel plans lists the plans, shares one as a `.walkieplan` file and imports one; "Save as a plan" turns a radio's channels into a new plan or the next version of one (docs/ANDROID.md). On the PC the plans are in the command line (`walkie plan`); the Windows app does not show them yet.
-
-## Windows app (no Python needed)
-
-`python packaging/build_portable.py` builds a self-contained folder on python.org's
-signed embeddable Python and installs it to `%LOCALAPPDATA%\Programs\WalkieProgrammer`
-(a copy is zipped to `dist/WalkieProgrammer-win64.zip` for other PCs: unzip anywhere
-and double-click `WalkieProgrammer.cmd`). `walkie.cmd` is the command line
-(`walkie read --port COM6`). "Create desktop shortcut.bat" adds a Desktop shortcut.
-
-Why a folder and not a single .exe: Windows 11's Smart App Control blocks unsigned
-executables, and this project has no code-signing certificate. A PyInstaller build
-(`packaging/walkie.spec`) is included for PCs without Smart App Control, but every
-binary in the portable folder is signed by the Python Software Foundation, so it runs
-everywhere. CHIRP sits in `lib/chirp` inside the folder and the in-app updater replaces
-it by downloading CHIRP's source archive from GitHub (no pip needed); the previous copy is
-kept as `lib/chirp.prev` for rollback.
-
-## Run
-
-Requirements: Python 3.13 and `pyserial`.
-The Radio Lab camera watcher (`cli watch`) also needs `opencv-python`; `requirements-dev.txt` lists it with the test tools.
+The Windows app and the command line need Python 3.13:
 
 ```powershell
-python -m walkie_programmer.ui.app
+python -m pip install pyserial bleak "chirp @ git+https://github.com/kk7ds/chirp.git"
+python -m walkie_programmer
 ```
 
-1. Pick the COM port (CH340 cable = COM6 here) and the radio model, or press **Detect**.
-2. **Read radio**. A backup is written to `backups/` every time.
-3. Edit channels (double-click a row), or read the second radio and use
-   **Copy channels to…** to move channels between radios. Digital GMSK
-   channels become plain analog FM on radios without digital.
-   The "Selected channels" row works on the rows you selected (or all when none
-   are selected): **Edit…** one channel, **Bulk edit…** scan / power / bandwidth /
-   tones / TX inhibit / rename on many at once, **Move…** to renumber a block of
-   channels (old slots are emptied), **Clear** to empty them.
-4. Select the target tab and press **Write radio**. The app reads the radio first
-   (another backup), writes, then reads again and verifies.
-5. **Export CSV** gives a CHIRP CSV you can import into any radio CHIRP supports.
-   **Save as… → .img** gives a CHIRP image for the M-13 Pro that CHIRP opens directly.
+`bleak` is only for Bluetooth. Without it the Bluetooth link is not shown and everything else works.
+`python packaging/build_portable.py` builds the Windows download: a self-contained folder on python.org's signed
+embeddable Python, zipped to `dist/WalkieProgrammer-win64.zip`. It also installs that folder to
+`%LOCALAPPDATA%\Programs\WalkieProgrammer` on the PC that builds it. CHIRP sits in `lib/chirp` inside the folder,
+and the in-app updater replaces it from CHIRP's source archive on GitHub. The previous copy is kept for rollback.
 
-Command line equivalents:
+The command line does the same work without a window:
 
 ```powershell
 python -m walkie_programmer.cli detect --port COM6
@@ -68,6 +94,7 @@ python -m walkie_programmer.cli copy --from-image <888.bin> --from-model BF-888S
 python -m walkie_programmer.cli write --port COM6 --model M-13 --image merged.bin
 python -m walkie_programmer.cli edit --image m13.bin --model M-13 --channels 1-16 --scan on --out m13b.bin
 python -m walkie_programmer.cli edit --image m13.bin --model M-13 --channels 23-38 --move-to 1 --out m13c.bin
+python -m walkie_programmer.cli plan list
 ```
 
 `edit` also takes `--power`, `--bandwidth`, `--rx-tone`, `--tx-tone`, `--rename PREFIX` and `--clear`.
@@ -81,7 +108,7 @@ means new models with no change here.
 
 Update policy: manual check, self-check, rollback.
 
-- **CHIRP library…** button in the app (or `python -m walkie_programmer.cli chirp-update check`)
+- **CHIRP library** in the app (or `python -m walkie_programmer.cli chirp-update check`)
   asks CHIRP's own "latest build" endpoint (the one the CHIRP program uses)
   and GitHub for the matching commit.
 - **Install update** installs that commit, then runs a self-check in a fresh
@@ -96,28 +123,29 @@ Because CHIRP is GPL, this project is GPL v3 as well: see [Licence](#licence).
 
 ## Radio Lab: radios nothing supports yet
 
-**Radio Lab…** in the app (or `python -m walkie_programmer.cli lab …`) has five stations:
+**Lab** in the Windows app (or `python -m walkie_programmer.cli lab`) has six stations:
 
 1. **Probe** sends every known handshake family (CHIRP's families, Baofeng GMSK with its
    dealer-password table, UV-5R and BTECH binary magics, UV-17 Pro strings, Retevis,
    Quansheng UV-K5, Kenwood "ID") at each baud rate and reports what answered, with
    the CHIRP models that use that handshake. Read-only.
-2. **Capture** records the factory software's conversation through a virtual COM port
-   pair. com0com 3.0.0.0 (signed) is installed on this PC with the pair COM10 <-> COM11:
-   point the factory software at COM10, the proxy listens on COM11 and bridges to the
-   real cable (COM6). Verified: reading the BF-888SD through COM10 with the proxy in
-   between gives the factory image, and the captured trace assembles to the same image.
+2. **Listen** records what the radio sends by itself while it powers on.
+3. **Capture** records the factory software's conversation through a virtual COM port
+   pair made with com0com 3.0.0.0 (signed), for example COM10 <-> COM11: point the factory
+   software at COM10, the proxy listens on COM11 and bridges to the real cable.
+   Verified: reading the BF-888SD through the pair with the proxy in between gives the
+   factory image, and the captured trace assembles to the same image.
    CHIRP's own trace files (`chirp-trace-*.txt` in %TEMP%) are accepted too.
-   To recreate the pair after a reinstall, run as administrator in
-   `C:\Program Files (x86)\com0com`: `setupc.exe preinstall` then
+   To make the pair, run as administrator in `C:\Program Files (x86)\com0com`:
+   `setupc.exe preinstall` then
    `setupc.exe install PortName=COM10,EmuBR=yes PortName=COM11,EmuBR=yes`.
-3. **Replay** replays a recorded read session on the radio and assembles the replies into
+4. **Replay** replays a recorded read session on the radio and assembles the replies into
    an image: a backup of any radio whose factory software works. A recorded write session
    can be replayed as an exact restore, or with payloads from an edited image.
-4. **Find fields** takes two known channel frequencies and locates the channel table
+5. **Find fields** takes two known channel frequencies and locates the channel table
    (base, stride, encoding), finds tones, and diffs two images so a toggled setting shows
    its byte and bit.
-5. **Build driver** writes a JSON spec to `lab_drivers/`; the radio then appears as
+6. **Build driver** writes a JSON spec to `lab_drivers/`; the radio then appears as
    "Lab: <name>" with read (replay), editing, and write (replay with substitution).
 
 Verified: assembling the BF-888SD's recorded read session reproduces its factory image
@@ -166,7 +194,7 @@ software or CHIRP and turn it into a `FakeLink` test first.
 walkie_programmer/core      channel model, codecs, serial link, driver base, registry, transfer
 walkie_programmer/drivers   one file per radio
 walkie_programmer/formats   CHIRP CSV, CHIRP .img, JSON project
-walkie_programmer/ui        Tkinter app
+walkie_programmer/ui        Tkinter app: a thin window over radio_api.py, as the Android app is
 walkie_programmer/cli.py    command line
 backups/  logs/  exports/   data written by the tool
 ```
@@ -185,9 +213,6 @@ It includes and builds on [CHIRP](https://github.com/kk7ds/chirp), copyright its
 GNU GPL v3: a copy of CHIRP is in `lib/chirp-android`, and the native drivers and the handshake table in
 `walkie_programmer/` were written from CHIRP's drivers. The other libraries it uses are listed, with their
 licences, in [THIRD-PARTY.md](THIRD-PARTY.md).
-
-Programming a radio changes how it transmits. You are responsible for using frequencies, power and tones
-that are legal where you are.
 
 ### Name and logo
 

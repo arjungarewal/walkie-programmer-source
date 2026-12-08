@@ -1,20 +1,23 @@
-"""Make the Android launcher icon from the MudddMafia badge with "WALKIE PROGRAMMER" written on it.
+"""Make the app icons from the MudddMafia badge with "WALKIE PROGRAMMER" written on it.
 
 A build tool for the PC, not part of the app: it needs Pillow (``pip install pillow``) and the Impact font that
 ships with Windows. Run from the repository root:
 
-    python packaging/make_icon.py
+    python packaging/make_icon.py             everything below
+    python packaging/make_icon.py windows     only the Windows icon, from the app-logo.png already made
 
 Input:  android/branding/muddmafia-round.png   (the badge as supplied, square, white background)
 Output: android/branding/app-logo.png          (the badge with the words, cut to its circle, nothing outside it)
         android/branding/badge-round.png       (the badge without the words, cut to its circle)
         android/app/src/main/res/drawable-*dpi/ic_launcher_foreground.png   (adaptive icon foreground, 108 dp)
         android/app/src/main/res/mipmap-*dpi/ic_launcher.png                (plain icon for Android 7)
+        walkie_programmer/ui/app.ico           (Windows: title bar, taskbar and Desktop shortcut)
 
 Only the circle is kept: the white square the artwork sits on is cut away. The adaptive icon's background is the
 ring's own black (res/values/ic_launcher_background.xml), so a launcher that shows a rounded square shows black
 corners, never white.
 """
+import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -24,6 +27,9 @@ SOURCE = ROOT / "android" / "branding" / "muddmafia-round.png"
 MASTER = ROOT / "android" / "branding" / "app-logo.png"
 PLAIN = ROOT / "android" / "branding" / "badge-round.png"
 RES = ROOT / "android" / "app" / "src" / "main" / "res"
+# in the Tk UI's folder, which the Android build leaves out, so the phone app does not carry it
+WINDOWS_ICON = ROOT / "walkie_programmer" / "ui" / "app.ico"
+WINDOWS_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)   # what Explorer, the title bar and the taskbar ask for
 
 WORDS = "WALKIE PROGRAMMER"
 CREAM = (217, 203, 176, 255)      # the colour of "MUDDD" in the badge
@@ -95,7 +101,17 @@ def on_clear(logo: Image.Image, canvas: int, size: int) -> Image.Image:
     return out
 
 
+def windows_icon(logo: Image.Image) -> None:
+    """One .ico holding every size, each scaled from the master: Windows then never scales one itself."""
+    frames = [logo.resize((n, n), Image.LANCZOS) for n in WINDOWS_SIZES]
+    frames[-1].save(WINDOWS_ICON, format="ICO", sizes=[(n, n) for n in WINDOWS_SIZES], append_images=frames[:-1])
+    print("wrote", WINDOWS_ICON)
+
+
 def main() -> None:
+    if sys.argv[1:] == ["windows"]:
+        windows_icon(Image.open(MASTER).convert("RGBA"))
+        return
     badge = Image.open(SOURCE).convert("RGBA")
     logo = circle_only(with_words(badge))
     logo.save(MASTER, optimize=True)
@@ -109,6 +125,7 @@ def main() -> None:
         side = round(LEGACY_DP * scale)
         on_clear(logo, side, side).save(legacy / "ic_launcher.png", optimize=True)
     print("wrote", MASTER)
+    windows_icon(logo)
 
 
 if __name__ == "__main__":

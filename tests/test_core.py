@@ -153,39 +153,6 @@ def test_registry_detect_uses_find_radio(monkeypatch):
     assert seen["kw"]["include_probe"] is False
 
 
-class _QuietLink:
-    """Stands in for SerialLink in the Windows search: no port is opened."""
-
-    def __new__(cls, port, baud, timeout=0.6):
-        from walkie_programmer.core.link import FakeLink
-        return FakeLink([(None, None)])
-
-
-@pytest.mark.parametrize("installed", [True, False])
-def test_windows_search_probes_only_with_chirp_and_keeps_one_log(monkeypatch, tmp_path, installed):
-    pytest.importorskip("tkinter")
-    from walkie_programmer.ui import app as app_mod
-    seen = {}
-
-    def fake_find(factory, progress, *args, **kw):
-        seen["kw"] = kw
-        seen["links"] = [factory(9600), factory(115200), factory(9600)]
-        seen["files"] = {id(link._logfile) for link in seen["links"]}
-        for link in seen["links"]:
-            link.write(b"x")
-            link.close()
-        return None
-    monkeypatch.setattr(app_mod, "find_radio", fake_find)
-    monkeypatch.setattr(app_mod, "SerialLink", _QuietLink)
-    monkeypatch.setattr(app_mod, "LOGS", tmp_path)
-    monkeypatch.setattr(app_mod, "chirp_installed", lambda: installed)
-    assert app_mod.App.search("COM99", lambda *a: None) is None
-    assert seen["kw"]["include_probe"] is installed
-    logs = list(tmp_path.glob("serial-detect-*.log"))
-    assert len(logs) == 1 and len(seen["files"]) == 1                 # one log for the whole search
-    assert logs[0].read_text(encoding="utf-8").count(" W ") == 3     # every try's frames are in it
-
-
 def test_registry_detect_without_a_single_driver_takes_the_first_candidate(monkeypatch):
     from walkie_programmer.core import detect as detect_mod, registry
     from walkie_programmer.drivers.baofeng_888sd import Baofeng888SD, BaofengW31D

@@ -11,7 +11,7 @@ Result: dist/WalkieProgrammer-portable/
     walkie.cmd                command line: walkie read --port COM6
     python/                   embeddable Python + Tk (signed)
     app/walkie_programmer     this program
-    app/site-packages         pure-Python dependencies (pyserial, lark, yattag)
+    app/site-packages         dependencies (pyserial, lark, yattag; bleak and winrt for Bluetooth)
     lib/chirp                 CHIRP's driver library (updatable in-app)
     backups/ logs/ exports/ lab_drivers/
 and dist/WalkieProgrammer-portable-win64.zip
@@ -36,9 +36,15 @@ BUILD_HOME = Path(os.environ.get("LOCALAPPDATA", ROOT)) / "Programs"
 FINAL = BUILD_HOME / "WalkieProgrammer"
 DIST = BUILD_HOME / "WalkieProgrammer.new"   # staged here, then swapped into place
 PY_VERSION = "%d.%d.%d" % sys.version_info[:3]
-USER_DIRS = ("backups", "logs", "exports", "lab_drivers")   # kept across rebuilds (see the swap below)
+USER_DIRS = ("backups", "logs", "exports", "lab_drivers", "plans")   # kept across rebuilds (see the swap below)
+# written by the radio-first API once the Windows screens use it; carried over when present, never created here
+USER_EXTRAS = ("workspace", "radios.json")
 EMBED_URL = f"https://www.python.org/ftp/python/{PY_VERSION}/python-{PY_VERSION}-embed-amd64.zip"
 PURE_DEPS = ["serial", "lark", "yattag"]
+# Bluetooth (walkie_programmer/ui/bledevice.py). bleak's Windows backend is the winrt packages, which hold the only
+# binaries in the build that python.org did not sign. Where Windows refuses to load them the app runs without
+# Bluetooth; where they are not installed on the build PC the build goes on without them.
+BLE_DEPS = ["bleak", "winrt", "typing_extensions"]
 
 
 def embed_zip(arg: str | None) -> Path:
@@ -54,7 +60,9 @@ def embed_zip(arg: str | None) -> Path:
 
 
 def main() -> int:
-    _remove(DIST)
+    if not _remove(DIST, attempts=20):   # a scanner can hold a folder of an earlier, failed build open for a while
+        print(f"cannot clear {DIST} (a file in it is open); close what holds it and build again")
+        return 1
     DIST.mkdir(parents=True)
     py = DIST / "python"
     with zipfile.ZipFile(embed_zip(sys.argv[1] if len(sys.argv) > 1 else None)) as z:
@@ -87,6 +95,19 @@ def main() -> int:
         src = Path(importlib.import_module(dep).__file__).parent
         shutil.copytree(src, site / dep, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "tests", "test"))
 
+    try:
+        for dep in BLE_DEPS:
+            module = importlib.import_module(dep)
+            if getattr(module, "__path__", None):      # a package (winrt is one without an __init__.py of its own)
+                shutil.copytree(Path(list(module.__path__)[0]), site / dep,
+                                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "__pyinstaller"))
+            else:
+                shutil.copy(module.__file__, site)
+    except ImportError as e:
+        print(f"note: built without Bluetooth ({e}); install it with: python -m pip install bleak")
+        for dep in BLE_DEPS:
+            shutil.rmtree(site / dep, ignore_errors=True)
+
     import chirp
     shutil.copytree(Path(chirp.__file__).parent, DIST / "lib" / "chirp",
                     ignore=shutil.ignore_patterns("__pycache__", "wxui", "*.pyc", "locale"))
@@ -101,6 +122,7 @@ def main() -> int:
     (DIST / "walkie.cmd").write_text(
         '@echo off\r\n"%~dp0python\\python.exe" -m walkie_programmer %*\r\n', encoding="ascii")
     shutil.copy(ROOT / "packaging" / "Create desktop shortcut.bat", DIST)
+    shutil.copy(ROOT / "walkie_programmer" / "ui" / "app.ico", DIST / "WalkieProgrammer.ico")   # the shortcut's icon
     shutil.copy(ROOT / "README.md", DIST)
     # fixtures live under app/ for the portable layout; tell paths.py where they are
     (DIST / "app" / "tests" / "fixtures" / ".keep").touch()
@@ -124,6 +146,12 @@ def main() -> int:
         for d in USER_DIRS:
             if (old / d).is_dir():
                 shutil.copytree(old / d, DIST / d, dirs_exist_ok=True)
+        for name in USER_EXTRAS:
+            src = old / name
+            if src.is_dir():
+                shutil.copytree(src, DIST / name, dirs_exist_ok=True)
+            elif src.is_file():
+                shutil.copy2(src, DIST / name)
     DIST.rename(FINAL)
     if not _remove(old):
         print(f"note: could not delete {old} (a file is still open); delete it later")

@@ -1,1017 +1,651 @@
-"""Walkie Programmer desktop window (Tkinter, no extra dependencies).
+"""The Walkie Programmer window: the user's radios by name on the left, the chosen radio's page on the right.
 
-Run:  python -m walkie_programmer.ui.app
+One button reads whatever radio is on the cable; the app then asks which of the user's radios it is. Everything a
+radio can do (write, copy, backups, plans, files) starts from its page. The screens only draw what the shared
+radio API returns and call it for every change, exactly as the Android app does, so both behave the same.
 """
 from __future__ import annotations
 
+import gc
+import os
 import queue
 import sys
 import threading
 import traceback
+import webbrowser
 from pathlib import Path
-from tkinter import BooleanVar, StringVar, Tk, Toplevel, filedialog, messagebox, ttk
-from typing import Callable, Optional, Type
+from tkinter import Menu, StringVar, TclError, Tk, filedialog, messagebox, ttk
 
-from ..core.channel import Channel, Tone, mhz
-from ..core import messages
-from ..core.detect import Found, find_radio
-from ..core.driver import RadioDriver, RadioError, RadioImage
-from ..core.errors import UserError
-from ..core.link import LinkError, OneLog, SerialLink
-from ..core.registry import (DRIVERS, chirp_installed, detecting_drivers, drivers_for_vendor, get_driver, is_native,
-                             list_ports, vendors)
-from ..core.readflow import read_after_search
-from ..core.writeflow import write_with_verify
-from ..core.transfer import bulk_edit, convert_channels, first_free_channel, merge, move_channels
-from ..formats import chirp_csv, chirp_img, project
+from .. import APP_VERSION, paths
+from ..android_api import AUTO
+from ..core import registry
+from . import api, logic, texts, theme
+from .api import ApiError
+from .dialogs import (CopyDialog, ErrorDialog, ModelPickerDialog, ReadingDialog, RenameDialog, DeleteRadioDialog,
+                      WhichModelDialog, WhichRadioDialog, WriteDialog)
+from .pcdevice import CancelToken, PcSerialDevice
+from .radio_page import RadioPage
+from .widgets import FlowFrame, ScrollFrame
 
-from ..paths import BACKUPS, LOGS  # noqa: E402
-from . import theme
-from .widgets import FlowFrame
-
-AUTO = "Auto-detect"
-NATIVE = "Walkie drivers"
-
-COLUMNS = [("ch", "Ch", 40), ("name", "Name", 110), ("rx", "RX MHz", 90), ("tx", "TX MHz", 90),
-           ("rxt", "RX tone", 70), ("txt", "TX tone", 70), ("pwr", "Power", 60), ("bw", "BW", 40),
-           ("skip", "Skip", 40), ("notes", "Notes", 220)]
-
-
-def row_values(ch: Optional[Channel], number: int) -> tuple:
-    if ch is None:
-        return (number, "", "", "", "", "", "", "", "", "")
-    notes = []
-    if ch.extras.get("digital"):
-        notes.append(f"GMSK digital, key {ch.extras.get('key')}")
-    if ch.tx_inhibit:
-        notes.append("TX inhibited")
-    if ch.extras.get("comment"):
-        notes.append(ch.extras["comment"])
-    return (ch.number, ch.name, mhz(ch.rx_hz), mhz(ch.tx_hz),
-            ch.rx_tone.label() if ch.rx_tone else "", ch.tx_tone.label() if ch.tx_tone else "",
-            ch.power, "NFM" if ch.narrow else "FM", "S" if ch.skip else "", "; ".join(notes))
-
-
-class RadioTab(ttk.Frame):
-    """One open radio: driver class, its image (if any) and the channel list."""
-
-    def __init__(self, master, driver_cls: Type[RadioDriver], image: Optional[RadioImage],
-                 channels: Optional[list[Optional[Channel]]] = None, source: str = ""):
-        super().__init__(master)
-        self.driver_cls = driver_cls
-        self.image = image
-        self.source = source
-        if channels is None:
-            channels = driver_cls(None).decode(image) if image else [None] * driver_cls.CHANNELS
-        self.channels: list[Optional[Channel]] = list(channels) + [None] * (driver_cls.CHANNELS - len(channels))
-        self.dirty = False
-
-        self.tree = ttk.Treeview(self, columns=[c[0] for c in COLUMNS], show="headings", selectmode="extended")
-        for key, title, width in COLUMNS:
-            self.tree.heading(key, text=title)
-            self.tree.column(key, width=width, minwidth=width, anchor="w", stretch=(key in ("name", "notes")))
-        vs = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
-        hs = ttk.Scrollbar(self, orient="horizontal", command=self.tree.xview)
-        self.tree.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
-        self.tree.grid(row=0, column=0, sticky="nsew")
-        vs.grid(row=0, column=1, sticky="ns")
-        hs.grid(row=1, column=0, sticky="ew")
-        self.rowconfigure(0, weight=1)
-        self.columnconfigure(0, weight=1)
-        theme.stripe(self.tree)
-        self.tree.bind("<Double-1>", lambda e: self.edit_selected())
-        self.tree.bind("<Delete>", lambda e: self.clear_selected())
-        self.refresh()
-
-    def title(self) -> str:
-        return f"{self.driver_cls.MODEL.split(' (')[0]}{' *' if self.dirty else ''}"
-
-    def refresh(self) -> None:
-        self.tree.delete(*self.tree.get_children())
-        for i, ch in enumerate(self.channels):
-            # for 1000-channel radios only list used channels plus a tail of 32 empties
-            if ch is None and len(self.channels) > 64 and i >= self.last_used() + 32:
-                break
-            tags = ("odd" if i % 2 else "even",) + (("empty",) if ch is None else ())
-            self.tree.insert("", "end", iid=str(i + 1), values=row_values(ch, i + 1), tags=tags)
-
-    def last_used(self) -> int:
-        used = [i for i, c in enumerate(self.channels) if c is not None]
-        return used[-1] if used else 0
-
-    def selected_numbers(self) -> list[int]:
-        return [int(i) for i in self.tree.selection()]
-
-    def set_channel(self, number: int, ch: Optional[Channel]) -> None:
-        self.channels[number - 1] = ch
-        self.dirty = True
-        if self.tree.exists(str(number)):
-            tags = ("odd" if (number - 1) % 2 else "even",) + (("empty",) if ch is None else ())
-            self.tree.item(str(number), values=row_values(ch, number), tags=tags)
-        else:
-            self.refresh()
-        self.event_generate("<<Changed>>")
-
-    def clear_selected(self) -> None:
-        for n in self.selected_numbers():
-            self.set_channel(n, None)
-
-    def edit_selected(self) -> None:
-        nums = self.selected_numbers()
-        if not nums:
-            return
-        n = nums[0]
-        ChannelEditor(self, self.driver_cls, n, self.channels[n - 1],
-                      on_save=lambda ch: self.set_channel(n, ch))
-
-
-class ChannelEditor(Toplevel):
-    def __init__(self, master, driver_cls: Type[RadioDriver], number: int, ch: Optional[Channel],
-                 on_save: Callable[[Optional[Channel]], None]):
-        super().__init__(master)
-        theme.paint(self)
-        self.title(f"Channel {number} — {driver_cls.MODEL}")
-        self.resizable(False, False)
-        self.driver_cls, self.number, self.orig, self.on_save = driver_cls, number, ch, on_save
-        f = ttk.Frame(self, padding=12)
-        f.grid(sticky="nsew")
-        self.v = {
-            "name": StringVar(value=ch.name if ch else ""),
-            "rx": StringVar(value=mhz(ch.rx_hz) if ch else ""),
-            "tx": StringVar(value=mhz(ch.tx_hz) if ch else ""),
-            "rxt": StringVar(value=ch.rx_tone.label() if ch and ch.rx_tone else ""),
-            "txt": StringVar(value=ch.tx_tone.label() if ch and ch.tx_tone else ""),
-            "pwr": StringVar(value=ch.power if ch else "high"),
-            "bw": StringVar(value="NFM" if ch and ch.narrow else "FM"),
-        }
-        self.skip = BooleanVar(value=bool(ch and ch.skip))
-        self.txinh = BooleanVar(value=bool(ch and ch.tx_inhibit))
-        rows = [("Name", "name"), ("RX MHz", "rx"), ("TX MHz (blank = same as RX)", "tx"),
-                ("RX tone (67.0 or D023N, blank = none)", "rxt"), ("TX tone", "txt")]
-        r = 0
-        for label, key in rows:
-            ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=2)
-            e = ttk.Entry(f, textvariable=self.v[key], width=28)
-            e.grid(row=r, column=1, sticky="ew", pady=2)
-            if key == "name" and not driver_cls.NAME_LENGTH:
-                e.state(["disabled"])
-            r += 1
-        ttk.Label(f, text="Power").grid(row=r, column=0, sticky="w")
-        ttk.Combobox(f, textvariable=self.v["pwr"], values=driver_cls.POWER_LEVELS, state="readonly",
-                     width=10).grid(row=r, column=1, sticky="w")
-        r += 1
-        ttk.Label(f, text="Bandwidth").grid(row=r, column=0, sticky="w")
-        ttk.Combobox(f, textvariable=self.v["bw"], values=["FM", "NFM"], state="readonly",
-                     width=10).grid(row=r, column=1, sticky="w")
-        r += 1
-        ttk.Checkbutton(f, text="Skip in scan", variable=self.skip).grid(row=r, column=1, sticky="w")
-        r += 1
-        ttk.Checkbutton(f, text="TX inhibit (receive only)", variable=self.txinh).grid(row=r, column=1, sticky="w")
-        r += 1
-        if ch and ch.extras.get("digital"):
-            ttk.Label(f, text=f"This is a GMSK digital channel (key {ch.extras.get('key')}). Tones do not apply.",
-                      foreground=theme.PALETTE["warn"], wraplength=320).grid(row=r, column=0, columnspan=2, sticky="w", pady=4)
-            r += 1
-        bar = ttk.Frame(f)
-        bar.grid(row=r, column=0, columnspan=2, sticky="e", pady=(10, 0))
-        ttk.Button(bar, text="Clear channel", command=self.clear).pack(side="left", padx=4)
-        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="left", padx=4)
-        ttk.Button(bar, text="Save", command=self.save).pack(side="left", padx=4)
-        self.grab_set()
-
-    def clear(self):
-        self.on_save(None)
-        self.destroy()
-
-    def save(self):
-        try:
-            rx = int(round(float(self.v["rx"].get()) * 1e6))
-            tx_txt = self.v["tx"].get().strip()
-            tx = int(round(float(tx_txt) * 1e6)) if tx_txt else rx
-            ch = Channel(
-                number=self.number, rx_hz=rx, tx_hz=tx,
-                name=self.v["name"].get()[: self.driver_cls.NAME_LENGTH] if self.driver_cls.NAME_LENGTH else "",
-                rx_tone=Tone.parse(self.v["rxt"].get()), tx_tone=Tone.parse(self.v["txt"].get()),
-                power=self.v["pwr"].get(), narrow=self.v["bw"].get() == "NFM",
-                skip=self.skip.get(), tx_inhibit=self.txinh.get(),
-                extras=dict(self.orig.extras) if self.orig else {},
-            )
-            if ch.extras.get("digital"):
-                ch.rx_tone = ch.tx_tone = None
-            ch.validate(self.driver_cls.BANDS)
-        except (ValueError, TypeError) as e:
-            messagebox.showerror("Invalid channel", str(e), parent=self)
-            return
-        self.on_save(ch)
-        self.destroy()
+OPEN_TYPES = [("Radio files", "*.bin *.img *.walkie *.walkieplan *.csv"), ("Backup", "*.bin"), ("CHIRP image", "*.img"),
+              ("Shared radio", "*.walkie"), ("Channel plan", "*.walkieplan"), ("CSV channels", "*.csv"), ("All files", "*.*")]
+SAVE_KINDS = {"bin": ("save_bin", ".bin", [("Backup", "*.bin")]), "img": ("save_img", ".img", [("CHIRP image", "*.img")]),
+              "csv": ("export_csv", ".csv", [("CSV channels", "*.csv")]),
+              "project": ("save_project", ".json", [("Project", "*.json")])}
+CABLE_TICK_MS = 2000
+LEFT_WIDTH = 330
 
 
 class App(Tk):
-    def __init__(self):
+    def __init__(self, device_factory=None) -> None:
+        """``device_factory()`` returns the device to read and write with instead of the cable (tests, demos)."""
         super().__init__()
+        self.icon_set = theme.apply_icon(self)
         theme.apply(self)
-        self.title("Walkie Programmer")
-        self.geometry("1040x660")
-        self.minsize(520, 360)
+        self.title(texts.WINDOW_TITLE)
+        self.geometry("1180x700")
+        self.minsize(760, 600)   # at this size the wrapped action rows still leave the grid several rows
+        self.device_factory = device_factory
         self.q: queue.Queue = queue.Queue()
         self.busy = False
+        self.sheet = None                 # the dialog on top, if any
+        self._job = (None, None)          # the running job's (report, done) callbacks
+        self._calls: dict = {}            # callbacks of background() work, by id
+        self._call_id = 0
+        self.page: RadioPage | None = None
+        self.selected: str = ""
+        self.cables: list[tuple[str, str]] | None = None   # None until the ports were listed once
+        self.port = StringVar()           # the cable in use ("COM6"); the Lab window reads it
+        self.ble = None                   # the Bluetooth radio in use as the port (a bledevice.BleRadio), or None
+        self.ble_scan_factory = None      # makes the scan of Radios nearby; set below when Bluetooth is available
+        self._noted: set[str] = set()     # models whose experimental note was shown this session
+        api.init()
+        from . import bledevice
+        if bledevice.available():
+            self.ble_scan_factory = bledevice.BleScan
+        self.protocol("WM_DELETE_WINDOW", self.quit_app)
         self._build()
-        self.refresh_ports()
-        self.after(100, self._poll)
+        self.refresh_cables()
+        self.refresh()
+        self.after(50, self._poll)
+        self.after(CABLE_TICK_MS, self._cable_tick)
 
-    # ------------------------------------------------------------------ UI
-    def _build(self):
-        header = ttk.Frame(self, style="Bg.TFrame", padding=(10, 8, 10, 2))
-        header.pack(fill="x")
-        ttk.Label(header, text="WALKIE PROGRAMMER", style="Title.TLabel").pack(side="left")
-        ttk.Label(header, text="  //  serial radio cloning, editing and lab", style="Dim.TLabel",
-                  background=theme.PALETTE["bg"]).pack(side="left")
-        ttk.Separator(self, orient="horizontal").pack(fill="x", padx=10)
+    # ------------------------------------------------------------------ layout
+    def _build(self) -> None:
+        self.columnconfigure(1, weight=1)
+        self.rowconfigure(1, weight=1)
+        head = ttk.Frame(self, style="Bg.TFrame", padding=(14, 8))
+        head.grid(row=0, column=0, columnspan=2, sticky="ew")
+        ttk.Label(head, text=texts.APP_TITLE, style="Title.TLabel").pack(side="left")
+        ttk.Label(head, text=texts.version(APP_VERSION), style="Dim.TLabel", background=theme.PALETTE["bg"]).pack(side="right")
+        self._menu()
 
-        top = FlowFrame(self, padding=(6, 4))
-        top.pack(fill="x", padx=6, pady=(4, 0))
-        port_grp = ttk.Frame(top)
-        ttk.Label(port_grp, text="PORT", style="Accent.TLabel").pack(side="left")
-        self.port = StringVar()
-        self.port_box = ttk.Combobox(port_grp, textvariable=self.port, width=9, state="readonly")
-        self.port_box.pack(side="left", padx=(6, 2))
-        ttk.Button(port_grp, text="\u21bb", width=3, style="Quiet.TButton", command=self.refresh_ports).pack(side="left")
-        top.add(port_grp)
-        radio_grp = ttk.Frame(top)
-        ttk.Label(radio_grp, text="RADIO", style="Accent.TLabel").pack(side="left")
-        self.vendor = StringVar(value=AUTO)
-        self.vendor_box = ttk.Combobox(radio_grp, textvariable=self.vendor, width=15, state="readonly")
-        self.vendor_box.pack(side="left", padx=(6, 2))
-        self.refresh_models()
-        self.vendor_box.bind("<<ComboboxSelected>>", lambda e: self._vendor_changed())
-        self.model = StringVar(value=AUTO)
-        self.model_box = ttk.Combobox(radio_grp, textvariable=self.model, width=30, state="readonly", values=[AUTO])
-        self.model_box.pack(side="left")
-        top.add(radio_grp)
-        self.acknowledged: set = set()
-        self.buttons = {}
-        for text, cmd in (("Detect", self.do_detect), ("Read radio", self.do_read), ("Write radio", self.do_write)):
-            self.buttons[text] = top.add(ttk.Button(top, text=text, command=cmd))
-        for text, cmd in (("Open\u2026", self.do_open), ("Save as\u2026", self.do_save), ("Import CSV", self.do_import_csv),
-                          ("Export CSV", self.do_export_csv), ("Radio Lab\u2026", self.do_lab),
-                          ("CHIRP library\u2026", self.do_chirp_library)):
-            top.add(ttk.Button(top, text=text, style="Quiet.TButton", command=cmd))
+        left = ScrollFrame(self, width=LEFT_WIDTH)
+        left.grid(row=1, column=0, sticky="ns", padx=(8, 4), pady=(0, 4))
+        left.pack_propagate(False)
+        col = ttk.Frame(left.inner, padding=10)
+        col.pack(fill="both", expand=True)
+        wrap = LEFT_WIDTH - 60
 
-        edit = FlowFrame(self, padding=(6, 0, 6, 2))
-        edit.pack(fill="x", padx=6)
-        edit.add(ttk.Label(edit, text="SELECTED", style="Accent.TLabel"))
-        for text, cmd in (("Edit\u2026", self.do_edit), ("Bulk edit\u2026", self.do_bulk), ("Move\u2026", self.do_move),
-                          ("Clear", self.do_clear), ("Copy to other radio\u2026", self.do_copy)):
-            edit.add(ttk.Button(edit, text=text, style="Quiet.TButton", command=cmd))
-        edit.add(ttk.Label(edit, text="click / shift-click / ctrl-click rows; none selected = all", style="Dim.TLabel"))
+        self.cable_text = ttk.Label(col, text="", wraplength=wrap, justify="left")
+        self.cable_text.pack(anchor="w", fill="x")
+        self.cable_box = ttk.Combobox(col, textvariable=StringVar(), state="readonly", width=24)
+        self.cable_box.bind("<<ComboboxSelected>>", lambda e: self._cable_chosen())
+        self.cable_text.bind("<Button-1>", lambda e: self.bluetooth_sheet() if self.bluetooth else None)
+        self.bt_link = ttk.Label(col, text=texts.USE_BLUETOOTH, style="Link.TLabel", cursor="hand2")
+        self.bt_link.bind("<Button-1>", lambda e: self.use_cable() if self.bluetooth else self.bluetooth_sheet())
+        if self.ble_scan_factory is not None:     # offered only where the Bluetooth library loads
+            self.bt_link.pack(anchor="w", pady=(2, 0))
+        self.read_button = ttk.Button(col, text=texts.READ_FROM_RADIO, style="Primary.TButton", command=self.read_radio)
+        self.read_button.pack(fill="x", pady=(8, 4))
+        link = ttk.Label(col, text=texts.CANT_FIND_RADIO, style="Link.TLabel", cursor="hand2", wraplength=wrap, justify="left")
+        link.pack(anchor="w", pady=(0, 10))
+        link.bind("<Button-1>", lambda e: self.choose_model())
 
-        self.nb = ttk.Notebook(self)
-        self.nb.pack(fill="both", expand=True, padx=8, pady=(2, 4))
-        self.nb.bind("<<Changed>>", lambda e: self._retitle())
+        ttk.Label(col, text=texts.MY_RADIOS, style="Heading.TLabel").pack(anchor="w", pady=(4, 4))
+        self.cards = ttk.Frame(col)
+        self.cards.pack(fill="x")
 
-        bottom = ttk.Frame(self, style="Bg.TFrame", padding=(10, 4))
-        bottom.pack(fill="x")
-        self.status = StringVar(value="ready. pick the port, press Read radio (Auto-detect finds the model); every read is backed up to backups/")
-        self.progress = ttk.Progressbar(bottom, length=180, mode="determinate")
-        self.progress.pack(side="right", padx=(8, 0))
-        ttk.Label(bottom, text=">", style="Status.TLabel").pack(side="left")
-        ttk.Label(bottom, textvariable=self.status, style="Status.TLabel", anchor="w").pack(side="left", fill="x", expand=True, padx=(6, 0))
+        ttk.Label(col, text=texts.QUICK_ACTIONS, style="Heading.TLabel").pack(anchor="w", pady=(14, 4))
+        for label, command in ((texts.COPY_BETWEEN, self.copy_between), (texts.OPEN_FILE, self.open_file),
+                               (texts.PLANS, self.plans), (texts.FILES, self.files)):
+            ttk.Button(col, text=label, command=command).pack(fill="x", pady=2)
 
-    def _vendor_changed(self):
-        v = self.vendor.get()
-        if v == AUTO:
-            values = [AUTO]
-        elif v == NATIVE:
-            values = [d.MODEL for d in DRIVERS]
-        elif v == "Lab drivers":
-            from ..core.registry import lab_drivers
-            values = [d.MODEL for d in lab_drivers()]
+        ttk.Label(col, text=texts.ADVANCED_TITLE, style="Heading.TLabel").pack(anchor="w", pady=(14, 4))
+        for label, about, command in ((texts.LAB, texts.ADVANCED_LAB, self.lab),
+                                      (texts.CHIRP_LIBRARY, texts.ADVANCED_CHIRP, self.chirp_library)):
+            ttk.Button(col, text=label, style="Quiet.TButton", command=command).pack(fill="x", pady=(2, 0))
+            ttk.Label(col, text=about, style="Dim.TLabel", wraplength=wrap, justify="left").pack(anchor="w", pady=(0, 4))
+
+        credits = FlowFrame(col)
+        credits.pack(fill="x", pady=(14, 0))
+        credits.add(ttk.Label(credits, text=texts.MADE_BY_SHORT, style="Dim.TLabel"))
+        for name, url in texts.CREDITS:
+            who = ttk.Label(credits, text=name, style="Link.TLabel", cursor="hand2")
+            who.bind("<Button-1>", lambda e, u=url: webbrowser.open(u))
+            credits.add(who)
+
+        self.right = ttk.Frame(self)
+        self.right.grid(row=1, column=1, sticky="nsew", padx=(4, 8), pady=(0, 4))
+        self.right.columnconfigure(0, weight=1)
+        self.right.rowconfigure(0, weight=1)
+        self.empty = ttk.Label(self.right, text=texts.NO_RADIO_OPEN, style="Dim.TLabel", padding=24, wraplength=420, justify="left")
+        self.empty.grid(row=0, column=0, sticky="nw")
+
+        self.status = ttk.Label(self, text="", style="Status.TLabel", padding=(14, 4), anchor="w")
+        self.status.grid(row=2, column=0, columnspan=2, sticky="ew")
+        self.bind("<Configure>", lambda e: self.status.configure(wraplength=max(300, self.winfo_width() - 40)) if e.widget is self else None)
+
+    def _menu(self) -> None:
+        colours = {"bg": theme.PALETTE["panel"], "fg": theme.PALETTE["text"], "activebackground": theme.PALETTE["accent"],
+                   "activeforeground": theme.PALETTE["sel_fg"]}
+        bar = Menu(self)
+        file_menu = Menu(bar, tearoff=False, **colours)
+        file_menu.add_command(label=texts.OPEN_FILE, command=self.open_file)
+        file_menu.add_command(label=texts.PLANS, command=self.plans)
+        file_menu.add_command(label=texts.FILES, command=self.files)
+        file_menu.add_separator()
+        for label, kind in ((texts.SAVE_BIN, "bin"), (texts.SAVE_IMG, "img"), (texts.EXPORT_CSV, "csv"), (texts.SAVE_PROJECT, "project")):
+            file_menu.add_command(label=label, command=lambda k=kind: self.save_from(self.selected, k))
+        file_menu.add_command(label=texts.IMPORT_CSV, command=lambda: self.import_csv(self.selected))
+        file_menu.add_separator()
+        file_menu.add_command(label="Exit", command=self.quit_app)
+        bar.add_cascade(label="File", menu=file_menu)
+        self.configure(menu=bar)
+
+    # ------------------------------------------------------------------ status, errors, busy
+    def say(self, text: str, error: bool = False) -> None:
+        self.status.configure(text=text, style="StatusError.TLabel" if error else "Status.TLabel")
+
+    def show_error(self, error: ApiError, retry=None, on_model=None) -> None:
+        if error.cancelled:
+            self.say(error.message)
+            return
+        self.say(logic.split_sentence(error.message)[0], error=True)
+        ErrorDialog(self, error.code, error.message, retry, on_model)
+
+    def guard(self) -> bool:
+        """True (and a status line saying so) while a read or write is running: nothing else may start."""
+        if self.busy:
+            self.say(texts.BUSY_TEXT, error=True)
+        return self.busy
+
+    def report_callback_exception(self, exc, val, tb) -> None:
+        """A failure in a button's or a timer's own code: the core's sentence if it has one, else one plain sentence;
+        the details go to the logs folder, never to the screen."""
+        if isinstance(val, ApiError):
+            self.show_error(val)
+            return
+        try:
+            paths.LOGS.mkdir(parents=True, exist_ok=True)
+            with open(paths.LOGS / "app-errors.log", "a", encoding="utf-8") as f:
+                f.write("\n--- window\n" + "".join(traceback.format_exception(exc, val, tb)))
+        except OSError:
+            pass
+        self.say(texts.INTERNAL_TEXT, error=True)
+
+    def quit_app(self) -> None:
+        """Close the app, but never in the middle of a read or a write: a write cut short leaves the radio half written."""
+        if not self.guard():
+            self.destroy()
+
+    def reveal(self, path: str) -> None:
+        """Show a saved file's folder in Explorer."""
+        try:
+            target = Path(path)
+            os.startfile(str(target if target.is_dir() else target.parent))  # noqa: S606 - opening a folder the app just wrote
+        except (OSError, AttributeError):
+            pass
+
+    # ------------------------------------------------------------------ jobs
+    def run_job(self, work, done, report=None) -> CancelToken:
+        """Run ``work(report, cancel)`` off the window's thread; ``done(result or ApiError)`` is called back on it."""
+        token = CancelToken()
+        gc.collect()   # closed dialogs are freed here, on the window's thread, not later on the worker's
+        self.busy = True
+        self.read_button.state(["disabled"])
+        # The worker must hold nothing of the window: an object of Tk that is freed on the worker's thread calls Tk
+        # from the wrong thread. So the callbacks stay here, and the worker only knows the queue.
+        self._job = (report, done)
+        q = self.q
+
+        def progress(cur, total, msg) -> None:
+            q.put(("progress", (int(cur), int(total), str(msg))))
+
+        def worker() -> None:
+            try:
+                result = work(progress, token)
+            except ApiError as e:
+                result = e
+            except Exception:  # noqa: BLE001 - a bug in the job: say one plain sentence, keep the details in the log
+                try:
+                    paths.LOGS.mkdir(parents=True, exist_ok=True)
+                    with open(paths.LOGS / "app-errors.log", "a", encoding="utf-8") as f:
+                        f.write("\n--- job\n" + traceback.format_exc())
+                except OSError:
+                    pass
+                result = ApiError(api.INTERNAL, texts.INTERNAL_TEXT)
+            q.put(("done", result))
+        threading.Thread(target=worker, daemon=True).start()
+        return token
+
+    def background(self, work, done) -> None:
+        """Run ``work()`` off the window's thread without making the app busy (a folder search);
+        ``done(result or ApiError)`` is called back on the window's thread."""
+        self._call_id += 1
+        key = self._call_id
+        self._calls[key] = done
+        q = self.q
+
+        def worker() -> None:
+            try:
+                result = work()
+            except ApiError as e:
+                result = e
+            except Exception:  # noqa: BLE001
+                result = ApiError(api.INTERNAL, texts.INTERNAL_TEXT)
+            q.put(("call", (key, result)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _poll(self) -> None:
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                report, done = self._job
+                try:
+                    if kind == "call":
+                        callback = self._calls.pop(payload[0], None)
+                        if callback is not None:
+                            callback(payload[1])
+                    elif kind == "progress":
+                        if report is not None:
+                            report(*payload)
+                    else:
+                        self.busy = False
+                        self._job = (None, None)
+                        self.read_button.state(["!disabled"])
+                        done(payload)
+                except TclError:
+                    pass   # the dialog that wanted this was closed
+        except queue.Empty:
+            pass
+        finally:
+            self.after(50, self._poll)   # whatever a callback did: a poll that stops leaves the app busy for good
+
+    # ------------------------------------------------------------------ the cable
+    @property
+    def bluetooth(self) -> bool:
+        """True while a Bluetooth radio, not the cable, is the port."""
+        return self.ble is not None
+
+    def bluetooth_sheet(self) -> None:
+        from .dialogs import BluetoothDialog
+        if self.ble_scan_factory is not None and not self.guard():
+            BluetoothDialog(self)
+
+    def use_bluetooth(self, radio) -> None:
+        """Make a radio found by the scan the port: Read and Write go over Bluetooth until Use the cable."""
+        self.ble = radio
+        self._show_port()
+        self.refresh_list_only()
+
+    def use_cable(self) -> None:
+        if self.guard():
+            return
+        self.ble = None
+        self._show_port()
+        self.refresh_list_only()
+
+    def refresh_cables(self) -> None:
+        try:
+            cables = registry.list_cables()
+        except Exception:  # noqa: BLE001 - a port list that fails is the same as no cable
+            cables = []
+        if cables == self.cables:
+            return
+        self.cables = cables
+        devices = [dev for dev, _ in cables]
+        if self.port.get() not in devices:
+            self.port.set(devices[0] if devices else "")
+        self._show_port()
+
+    def _show_port(self) -> None:
+        """The line above Read: the Bluetooth radio in use, or the cable (a chooser when there are several)."""
+        cables = self.cables or []
+        self.bt_link.configure(text=texts.USE_CABLE if self.bluetooth else texts.USE_BLUETOOTH)
+        if self.bluetooth:
+            self.cable_text.configure(text=texts.bluetooth_port(self.cable_label()), style="Accent.TLabel", cursor="hand2")
+            self.cable_box.pack_forget()
+            return
+        self.cable_text.configure(cursor="")
+        if not cables:
+            self.cable_text.configure(text=texts.NO_CABLE, style="Warn.TLabel")
+            self.cable_box.pack_forget()
+        elif len(cables) == 1:
+            self.cable_text.configure(text=texts.cable_found(cables[0][1]), style="Accent.TLabel")
+            self.cable_box.pack_forget()
         else:
-            values = [d.MODEL for d in drivers_for_vendor(v)]
-        self.model_box["values"] = values
-        self.model.set(values[0] if values else AUTO)
+            self.cable_text.configure(text=texts.cables_found(len(cables)), style="Accent.TLabel")
+            self.cable_box.configure(values=[label for _, label in cables])
+            self.cable_box.set(self.cable_label())
+            self.cable_box.pack(anchor="w", pady=(4, 0), after=self.cable_text)
 
-    def select_model(self, cls: Type[RadioDriver]):
-        """Point the pickers at a driver class (after Detect)."""
-        self.vendor.set(NATIVE if is_native(cls) else cls.VENDOR)
-        self._vendor_changed()
-        self.model.set(cls.MODEL)
+    def _cable_chosen(self) -> None:
+        self.port.set(next((dev for dev, label in self.cables or [] if label == self.cable_box.get()), self.port.get()))
 
-    def confirm_experimental(self, cls: Type[RadioDriver], action: str) -> bool:
-        """CHIRP marks many drivers experimental; show its warning once per session."""
-        warn = getattr(cls, "experimental_warning", None)
-        text = warn() if warn else None
-        if not text or cls in self.acknowledged:
-            return True
-        instr = (getattr(cls, "instructions", lambda: {})() or {}).get(action) or ""
-        ok = messagebox.askokcancel("CHIRP driver notice", f"{messages.display_model(cls.MODEL)}\n\n{text.strip()}\n\n{instr.strip()}".strip())
-        if ok:
-            self.acknowledged.add(cls)
-        return ok
+    def _cable_tick(self) -> None:
+        if not self.busy:
+            self.refresh_cables()
+        self.after(CABLE_TICK_MS, self._cable_tick)
 
-    def do_chirp_library(self):
-        ChirpLibraryDialog(self)
+    def cable_label(self, port: str = "") -> str:
+        if not port and self.ble is not None:
+            from .bledevice import bluetooth_label
+            return bluetooth_label(self.ble.name, self.ble.address)
+        port = port or self.port.get()
+        return next((label for dev, label in self.cables or [] if dev == port), port)
 
-    def do_lab(self):
+    def has_cable(self, port: str = "") -> bool:
+        return self.device_factory is not None or self.bluetooth or bool(port or self.port.get())
+
+    def make_device(self, port: str = ""):
+        if self.device_factory is not None:
+            return self.device_factory()
+        if not port and self.ble is not None:
+            from .bledevice import BleSerialDevice
+            return BleSerialDevice(self.ble.address, self.cable_label(), scanned=self.ble.device)
+        port = port or self.port.get()
+        return PcSerialDevice(port, self.cable_label(port))
+
+    def _no_cable(self, retry) -> None:
+        self.show_error(ApiError("cable_error", texts.NO_CABLE + ". Then try again."), retry=retry)
+
+    # ------------------------------------------------------------------ my radios
+    def refresh(self, status: str | None = None) -> None:
+        """Redraw the radio list and the open page from the API; ``status`` goes to the status line."""
+        try:
+            radios = api.call("radios")
+        except ApiError as e:
+            radios = []
+            self.say(e.message, error=True)
+        self.radios = radios
+        for child in self.cards.winfo_children():
+            child.destroy()
+        if not radios:
+            ttk.Label(self.cards, text=texts.no_radios(self.bluetooth), style="Dim.TLabel", wraplength=LEFT_WIDTH - 60,
+                      justify="left").pack(anchor="w")
+        for r in radios:
+            self._card(r)
+        if self.selected and not any(r["id"] == self.selected for r in radios):
+            self._close_page()
+        elif self.page is not None:
+            self.page.refresh()
+        if status:
+            self.say(status)
+
+    def _card(self, r: dict) -> None:
+        chosen = r["id"] == self.selected
+        prefix = "CardSel" if chosen else "Card"
+        card = ttk.Frame(self.cards, style=f"{prefix}.TFrame", padding=(8, 6), cursor="hand2")
+        card.pack(fill="x", pady=2)
+        wrap = LEFT_WIDTH - 80
+        lines = [(r["name"], f"{prefix}Name.TLabel"), (texts.model_line(r["model"], r["channels"]), f"{prefix}Dim.TLabel")]
+        about = " · ".join(p for p in (texts.last_read(r["last_read_text"]) if r["last_read_text"] else "", texts.backups(r["backups"])) if p)
+        lines.append((about, f"{prefix}Dim.TLabel"))
+        state = texts.state_word(r["state"])
+        if state:
+            lines.append((state, f"{prefix}Warn.TLabel"))
+        widgets = [card]
+        for text, style in lines:
+            label = ttk.Label(card, text=text, style=style, wraplength=wrap, justify="left", cursor="hand2")
+            label.pack(anchor="w")
+            widgets.append(label)
+        for w in widgets:
+            w.bind("<Button-1>", lambda e, rid=r["id"]: self.open_radio(rid))
+            w.bind("<Button-3>", lambda e, radio=r: self._card_menu(e, radio))
+
+    def _card_menu(self, event, radio: dict) -> None:
+        menu = Menu(self, tearoff=False, bg=theme.PALETTE["panel"], fg=theme.PALETTE["text"],
+                    activebackground=theme.PALETTE["accent"], activeforeground=theme.PALETTE["sel_fg"])
+        menu.add_command(label=texts.OPEN, command=lambda: self.open_radio(radio["id"]))
+        menu.add_command(label=texts.RENAME, command=lambda: RenameDialog(self, radio["id"], radio["name"]))
+        menu.add_command(label=texts.DELETE_RADIO, command=lambda: None if self.guard() else DeleteRadioDialog(self, radio["id"], radio["name"]))
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def open_radio(self, radio_id: str, banner: str | None = None) -> None:
+        """Show a radio's page; ``banner`` is the sentence about what just happened to it."""
+        if self.page is not None and self.selected == radio_id:
+            self.page.refresh(banner)
+        else:
+            self._close_page(redraw=False)
+            self.selected = radio_id
+            self.empty.grid_forget()
+            self.page = RadioPage(self.right, self, radio_id)
+            self.page.grid(row=0, column=0, sticky="nsew")
+            if banner:
+                self.page.refresh(banner)
+        self.refresh_list_only()
+        if banner:
+            self.say(logic.split_sentence(banner)[0])
+
+    def refresh_list_only(self) -> None:
+        page, self.page = self.page, None    # redraw the cards without redrawing the page
+        try:
+            self.refresh()
+        finally:
+            self.page = page
+
+    def _close_page(self, redraw: bool = True) -> None:
+        if self.page is not None:
+            self.page.destroy()
+            self.page = None
+        self.selected = ""
+        self.empty.grid(row=0, column=0, sticky="nw")
+        if redraw:
+            self.refresh_list_only()
+
+    def radio_deleted(self, radio_id: str) -> None:
+        if self.selected == radio_id:
+            self._close_page(redraw=False)
+        self.refresh()
+
+    # ------------------------------------------------------------------ reading
+    def read_radio(self, model: str = AUTO, port: str = "") -> None:
+        if self.guard():
+            return
+        if not self.has_cable(port):
+            self._no_cable(lambda: self.read_radio(model, port))
+            return
+        device = self.make_device(port)
+        token_box: list = []
+        dialog = ReadingDialog(self, on_cancel=lambda: token_box and token_box[0].cancel())
+
+        def done(result) -> None:
+            dialog.close()
+            if isinstance(result, ApiError):
+                self.show_error(result, retry=lambda: self.read_radio(model, port), on_model=lambda: self.choose_model(port))
+                return
+            if result.get("needs_model"):
+                WhichModelDialog(self, result["question"], result["models"], result["preferred"], lambda m: self.read_radio(m, port))
+                return
+            self.say(texts.FOUND_PREFIX + texts.model_name(result["model"]) + ".")
+            self.which_radio(result)
+
+        cable = self.cable_label(port)
+        token_box.append(self.run_job(lambda report, cancel: api.call("read", device, report, cancel, model, cable), done, dialog.report))
+
+    def choose_model(self, port: str = "") -> None:
+        if self.guard():
+            return
+        try:
+            ports = [(dev, f"{dev}  {about}") for dev, about in registry.list_ports()]
+        except Exception:  # noqa: BLE001
+            ports = []
+        ModelPickerDialog(self, lambda model, chosen: self.read_radio(model, chosen or port), ports, port or self.port.get())
+
+    def which_radio(self, pending: dict) -> None:
+        WhichRadioDialog(self, pending, lambda res: self.open_radio(res["radio_id"], banner=res["banner"]))
+
+    # ------------------------------------------------------------------ writing and moving
+    def experimental_note(self, model: str) -> str:
+        """A CHIRP driver's caution, the first time this model is written in this session; else ""."""
+        if model in self._noted:
+            return ""
+        self._noted.add(model)
+        return api.experimental_warning(model)
+
+    def write_radio(self, radio_id: str) -> None:
+        if self.guard():
+            return
+        if not self.has_cable():
+            self._no_cable(lambda: self.write_radio(radio_id))
+            return
+        try:
+            page = api.call("radio_page", radio_id)
+        except ApiError as e:
+            self.show_error(e)
+            return
+        WriteDialog(self, page)
+
+    def apply_move(self, radio_id: str, plan: logic.MoveRequest, parent=None) -> bool:
+        """Move channels as planned, asking first when something is replaced or left out. True when moved."""
+        try:
+            numbers = api.dumps(list(plan.numbers))
+            notes = api.call("move_channels", radio_id, numbers, plan.start, True)["notes"]
+            if plan.needs_confirm and not messagebox.askyesno(texts.MOVE_CONFIRM_TITLE, logic.move_confirm_text(plan, notes),
+                                                              parent=parent or self):
+                return False
+            api.call("move_channels", radio_id, numbers, plan.start, False)
+        except ApiError as e:
+            self.show_error(e)
+            return False
+        self.refresh(texts.MOVED)
+        if self.page is not None and self.page.radio_id == radio_id:
+            self.page.select_numbers(plan.destinations)
+        return True
+
+    # ------------------------------------------------------------------ files
+    def open_file(self) -> None:
+        if self.guard():
+            return
+        path = filedialog.askopenfilename(title=texts.OPEN_FILE, filetypes=OPEN_TYPES, parent=self)
+        if path:
+            self.open_path(path)
+
+    def open_path(self, path: str, model_hint: str = AUTO) -> None:
+        """Open a backup, a CHIRP image, a shared radio, a channel plan or CSV channels."""
+        suffix = Path(path).suffix.lower()
+        if suffix == ".walkieplan":
+            from .plans import import_plan
+            import_plan(self, path)
+            return
+        if suffix == ".csv":
+            self.import_csv(self.selected, path)
+            return
+        try:
+            res = api.call("open_file", path, model_hint)
+        except ApiError as e:
+            if e.code == "file_model_unknown":
+                self.show_error(e, on_model=lambda: ModelPickerDialog(self, lambda model, port: self.open_path(path, model), action=texts.OPEN))
+            else:
+                self.show_error(e)
+            return
+        if "radio_id" in res:          # a shared radio: a new radio every time
+            self.open_radio(res["radio_id"], banner=res["banner"])
+        else:
+            self.which_radio(res)
+
+    def import_csv(self, radio_id: str = "", path: str = "") -> None:
+        if self.guard():
+            return
+        if not radio_id:
+            from .files import PickRadioDialog
+            radios = [r for r in api.call("radios") if logic.has_image(r)]
+            if not radios:
+                self.say("Read a radio first: CSV channels go into one of your radios.", error=True)
+                return
+            PickRadioDialog(self, texts.IMPORT_CSV, radios, lambda rid: self.import_csv(rid, path))
+            return
+        path = path or filedialog.askopenfilename(title=texts.IMPORT_CSV, filetypes=[("CSV channels", "*.csv"), ("All files", "*.*")], parent=self)
+        if not path:
+            return
+        try:
+            name = api.call("radio_page", radio_id)["name"]
+            preview = api.call("import_csv", radio_id, path, True)
+            if not preview["count"]:
+                self.say(texts.CSV_NOTHING, error=True)
+                return
+            question = "\n".join([texts.csv_preview(preview["count"], preview["first"], name), *preview["notes"]])
+            if not messagebox.askyesno(texts.CSV_TITLE, question, parent=self):
+                return
+            done = api.call("import_csv", radio_id, path, False)
+        except ApiError as e:
+            self.show_error(e)
+            return
+        self.open_radio(radio_id)
+        self.refresh(texts.csv_imported(done["count"], name))
+
+    def save_from(self, radio_id: str, kind: str) -> None:
+        if not radio_id:
+            self.say(texts.NO_RADIO_OPEN, error=True)
+            return
+        call, ext, types = SAVE_KINDS[kind]
+        try:
+            name = api.call("radio_page", radio_id)["name"]
+        except ApiError as e:
+            self.show_error(e)
+            return
+        safe = "".join(c if c.isalnum() or c in "-_ " else "_" for c in name).strip() or "radio"
+        path = filedialog.asksaveasfilename(parent=self, defaultextension=ext, filetypes=types, initialfile=safe + ext,
+                                            initialdir=str(paths.EXPORTS))
+        if not path:
+            return
+        try:
+            count = api.call(call, radio_id, path)
+        except ApiError as e:
+            self.show_error(e)
+            return
+        self.say(texts.exported(count, Path(path).name) if kind == "csv" else texts.saved(Path(path).name))
+
+    # ------------------------------------------------------------------ the other windows
+    def copy_between(self) -> None:
+        if not self.guard():
+            CopyDialog(self)
+
+    def plans(self) -> None:
+        from .plans import PlansWindow
+        if not self.guard():
+            PlansWindow(self)
+
+    def files(self) -> None:
+        from .files import FilesWindow
+        if not self.guard():
+            FilesWindow(self)
+
+    def lab(self) -> None:
         from .lab_window import RadioLabWindow
         RadioLabWindow(self)
 
-    def refresh_models(self):
-        """Re-read vendors (CHIRP + Lab drivers) after something was installed or saved."""
-        from ..core.registry import lab_drivers
-        extra = ["Lab drivers"] if lab_drivers() else []
-        self.vendor_box["values"] = [AUTO, NATIVE] + extra + (vendors() if chirp_installed() else [])
+    def chirp_library(self) -> None:
+        from .chirp_dialog import ChirpLibraryDialog
+        ChirpLibraryDialog(self)
 
-    def _retitle(self):
-        for i, tab in enumerate(self.tabs()):
-            self.nb.tab(i, text=tab.title())
+    def refresh_models(self) -> None:
+        """The Lab calls this after saving a driver. The model picker reads the list each time it opens."""
 
-    def tabs(self) -> list[RadioTab]:
-        return [self.nb.nametowidget(t) for t in self.nb.tabs()]
 
-    def current_tab(self) -> Optional[RadioTab]:
-        if not self.nb.tabs():
-            return None
-        return self.nb.nametowidget(self.nb.select())
-
-    def add_tab(self, tab: RadioTab) -> RadioTab:
-        tab.bind("<<Changed>>", lambda e: self._retitle(), add=True)
-        self.nb.add(tab, text=tab.title())
-        self.nb.select(tab)
-        return tab
-
-    def refresh_ports(self):
-        ports = list_ports()
-        self.port_box["values"] = [p for p, _ in ports]
-        if ports and self.port.get() not in [p for p, _ in ports]:
-            self.port.set(ports[0][0])
-        if not ports:
-            self.port.set("")
-            self.status.set("No serial ports found. Plug in the programming cable.")
-
-    def set_busy(self, busy: bool):
-        self.busy = busy
-        for b in self.buttons.values():
-            b.state(["disabled"] if busy else ["!disabled"])
-
-    # ------------------------------------------------------------ threads
-    def run_bg(self, fn, done):
-        """Run fn(progress) in a thread; call done(result|exception) on the UI thread."""
-        if self.busy:
-            return
-        if not self.port.get():
-            messagebox.showerror("No port", "Select a serial port first.")
-            return
-        self.set_busy(True)
-        self.progress["value"] = 0
-
-        def progress(cur, total, msg):
-            self.q.put(("progress", cur, total, msg))
-
-        def worker():
-            try:
-                self.q.put(("done", done, fn(progress)))
-            except Exception as e:  # noqa: BLE001 - shown to the user
-                traceback.print_exc()
-                self.q.put(("done", done, e))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _poll(self):
-        try:
-            while True:
-                item = self.q.get_nowait()
-                if item[0] == "progress":
-                    _, cur, total, msg = item
-                    self.progress["maximum"] = total or 1
-                    self.progress["value"] = cur
-                    self.status.set(f"{msg}  {cur}/{total}" if total else msg)
-                else:
-                    _, done, result = item
-                    self.set_busy(False)
-                    done(result)
-        except queue.Empty:
-            pass
-        self.after(100, self._poll)
-
-    def show_error(self, e: Exception):
-        if isinstance(e, UserError):
-            msg = e.message
-        else:
-            msg = str(e) if isinstance(e, (RadioError, LinkError, ValueError)) else f"{type(e).__name__}: {e}"
-        self.status.set("Failed: " + msg)
-        messagebox.showerror("Radio error", msg + "\n\nTips: radio on, volume up, plug pushed in fully, "
-                             "no other program (CHIRP) using the port.")
-
-    # ------------------------------------------------------------ actions
-    @staticmethod
-    def search(port: str, progress) -> Optional[Found]:
-        """The shared search (core.detect.find_radio) on this port; its progress texts go to the status line.
-        One detection log per search; without CHIRP only the native drivers are tried (nothing else could be read)."""
-        links = OneLog(lambda baud: SerialLink(port, baud, timeout=0.6), LOGS, "detect")
-        try:
-            return find_radio(links, lambda text: progress(0, 0, text), include_probe=chirp_installed())
-        finally:
-            links.close()
-
-    def show_found(self, found: Found):
-        """Point the pickers at what Detect found; several candidates: the best guess, and ask which one."""
-        if found.driver is not None:
-            self.select_model(found.driver)
-            self.status.set(f"Detected: {found.description}")
-        else:
-            self.select_model(found.candidates[0])
-            self.status.set(messages.which_model(found.family_label))
-
-    def do_detect(self):
-        port = self.port.get()
-
-        def job(progress):
-            found = self.search(port, progress)
-            return found if found and (found.driver or found.candidates) else None
-
-        def done(result):
-            if isinstance(result, Exception):
-                return self.show_error(result)
-            if not result:
-                self.status.set(messages.not_answering(port))
-                messagebox.showinfo("Detect", messages.not_answering(port))
-                return
-            self.show_found(result)
-
-        self.run_bg(job, done)
-
-    def do_read(self):
-        port = self.port.get()
-        chosen = self.model.get()
-        if chosen != AUTO and not self.confirm_experimental(get_driver(chosen), "download"):
-            return
-
-        def job(progress):
-            if chosen == AUTO:
-                found = self.search(port, progress)
-                if not found or not (found.driver or found.candidates):
-                    raise UserError("not_answering", messages.not_answering(port))
-                if found.driver is None:   # several models answer alike: the user picks, then presses Read again
-                    return found
-                cls = found.driver
-            else:
-                cls = get_driver(chosen)
-
-            def open_link():
-                link = SerialLink(port, cls.BAUD)
-                link.start_log(LOGS, f"read-{messages.display_model(cls.MODEL).split()[0]}")
-                return link
-            if chosen == AUTO:   # straight after the search: let the radio settle, retry once (the port is closed)
-                img = read_after_search(cls, open_link, progress)
-            else:
-                link = open_link()
-                try:
-                    img = cls(link).read(progress)
-                finally:
-                    link.close()
-            path = img.save(BACKUPS)
-            return cls, img, path
-
-        def done(result):
-            if isinstance(result, Exception):
-                return self.show_error(result)
-            if isinstance(result, Found):
-                return self.show_found(result)
-            cls, img, path = result
-            tab = self.add_tab(RadioTab(self.nb, cls, img, source=str(path)))
-            used = sum(1 for c in tab.channels if c)
-            self.status.set(f"Read {messages.display_model(cls.MODEL)}: {used} channels. Backup saved to {path.name}")
-
-        self.run_bg(job, done)
-
-    def do_write(self):
-        tab = self.current_tab()
-        if tab is None:
-            return messagebox.showinfo("Write", "Open or read a radio first.")
-        if tab.image is None:
-            return messagebox.showerror("Write", "This tab has no radio image. Read the radio first so its "
-                                                 "settings are known, then copy channels into it.")
-        cls, port = tab.driver_cls, self.port.get()
-        if not self.confirm_experimental(cls, "upload"):
-            return
-        model = messages.display_model(cls.MODEL)
-        if self.model.get() not in (AUTO, cls.MODEL):
-            if not messagebox.askyesno("Model mismatch", f"The tab is {model} but the selected radio is "
-                                       f"{messages.display_model(self.model.get())}. Write to the {model} anyway?"):
-                return
-        used = sum(1 for c in tab.channels if c)
-        if not messagebox.askyesno("Write to radio",
-                                   f"Write {used} channels to the {model} on {port}?\n\n"
-                                   f"Source image: {tab.source or 'edited in app'}\n"
-                                   "A backup of the current radio contents will be read first and saved to backups/."):
-            return
-
-        def job(progress):
-            try:
-                image = cls(None).encode(tab.channels, tab.image)
-            except (RadioError, ValueError) as e:   # a channel this radio cannot hold: nothing is opened
-                raise UserError("invalid_channel", str(e)) from None
-            saved = {}
-
-            def open_link() -> SerialLink:
-                link = SerialLink(port, cls.BAUD)
-                link.start_log(LOGS, f"write-{messages.display_model(cls.MODEL).split()[0]}")
-                return link
-
-            def on_backup(before: RadioImage) -> None:
-                stem = f"{messages.display_model(cls.MODEL).split()[0]}_before-write_{before.read_at:%Y%m%d-%H%M%S}"
-                saved["path"] = before.save(BACKUPS, stem)
-
-            outcome = write_with_verify(cls, open_link, image, progress, lambda: False, on_backup,
-                                        name=messages.display_model(cls.MODEL), intended=list(tab.channels))
-            return saved["path"], outcome.after, outcome.mismatch
-
-        def done(result):
-            if isinstance(result, Exception):
-                return self.show_error(result)
-            backup, after, mismatch = result
-            tab.image, tab.dirty, tab.source = after, False, "radio"
-            self._retitle()
-            if mismatch:
-                self.status.set(f"Write finished but channels {mismatch[:10]} read back differently.")
-                messagebox.showwarning("Verify", f"Channels {mismatch[:10]} read back differently from what was sent.")
-            else:
-                self.status.set(f"Write verified by re-reading the radio. Pre-write backup: {backup.name}")
-                messagebox.showinfo("Write complete", f"Write verified by reading the radio back.\n\nBackup of the "
-                                    f"previous contents: {backup}")
-
-        self.run_bg(job, done)
-
-    def do_open(self):
-        path = filedialog.askopenfilename(filetypes=[("Radio images / projects", "*.bin *.img *.json"), ("All", "*.*")])
-        if not path:
-            return
-        p = Path(path)
-        try:
-            if p.suffix.lower() == ".json":
-                for r in project.load(p):
-                    cls = get_driver(r["model"])
-                    self.add_tab(RadioTab(self.nb, cls, r["image"], r["channels"], source=str(p)))
-                self.status.set(f"Opened project {p.name}")
-                return
-            cls = self._driver_for_file(p)
-            data = chirp_img.read(p)[0] if p.suffix.lower() == ".img" else RadioImage.load(p, cls.MODEL).data
-            img = RadioImage(cls.MODEL, data)
-            cls(None).check_image(img)
-            self.add_tab(RadioTab(self.nb, cls, img, source=str(p)))
-            self.status.set(f"Opened {p.name} as {messages.display_model(cls.MODEL)}")
-        except Exception as e:  # noqa: BLE001
-            self.show_error(e)
-
-    def _driver_for_file(self, p: Path) -> Type[RadioDriver]:
-        """Pick the driver for an image file: the chosen model, else by size / sidecar / CHIRP metadata."""
-        if self.model.get() != AUTO:
-            return get_driver(self.model.get())
-        if p.suffix.lower() == ".img":
-            meta = chirp_img.read(p)[1]
-            for d in DRIVERS:
-                if meta.get("rclass") and meta["rclass"] == getattr(d, "CHIRP_RCLASS", None):
-                    return d
-        else:
-            side = RadioImage.load(p)
-            for d in DRIVERS:
-                if side.model == d.MODEL:
-                    return d
-            try:
-                return get_driver(side.model)   # e.g. a generic GMSK variant named at detection
-            except KeyError:
-                pass
-        size = p.stat().st_size
-        # one driver per family (the BF-888SD variants share the size); 153 = CHIRP trailer
-        matches = [d for d in detecting_drivers() if d.IMAGE_SIZE in (size, size - 153)]
-        if len(matches) == 1:
-            return matches[0]
-        raise ValueError("cannot tell which radio this file belongs to; choose the model in the Radio box")
-
-    def do_save(self):
-        tab = self.current_tab()
-        if tab is None:
-            return
-        cls = tab.driver_cls
-        types = [("Project (all tabs)", "*.json"), ("Raw image", "*.bin")]
-        if getattr(cls, "CHIRP_RCLASS", None):
-            types.append(("CHIRP image", "*.img"))
-        path = filedialog.asksaveasfilename(filetypes=types, defaultextension=".json")
-        if not path:
-            return
-        p = Path(path)
-        try:
-            if p.suffix.lower() == ".json":
-                project.save(p, [{"model": t.driver_cls.MODEL, "channels": t.channels, "image": t.image} for t in self.tabs()])
-            else:
-                if tab.image is None:
-                    raise ValueError("no image in this tab; read the radio first")
-                img = cls(None).encode(tab.channels, tab.image)
-                if p.suffix.lower() == ".img":
-                    chirp_img.write(p, img.data, cls.CHIRP_RCLASS, cls.VENDOR, cls.CHIRP_MODEL)
-                else:
-                    p.write_bytes(img.data)
-            self.status.set(f"Saved {p}")
-        except Exception as e:  # noqa: BLE001
-            self.show_error(e)
-
-    def do_export_csv(self):
-        tab = self.current_tab()
-        if tab is None:
-            return
-        path = filedialog.asksaveasfilename(filetypes=[("CHIRP CSV", "*.csv")], defaultextension=".csv")
-        if path:
-            chirp_csv.save(Path(path), tab.channels, tab.driver_cls.POWER_WATTS)
-            self.status.set(f"Exported {sum(1 for c in tab.channels if c)} channels to {Path(path).name}")
-
-    def do_import_csv(self):
-        tab = self.current_tab()
-        if tab is None:
-            return messagebox.showinfo("Import CSV", "Read or open the target radio first, then import.")
-        path = filedialog.askopenfilename(filetypes=[("CHIRP CSV", "*.csv")])
-        if not path:
-            return
-        try:
-            chans = chirp_csv.load(Path(path))
-        except Exception as e:  # noqa: BLE001
-            return self.show_error(e)
-        conv, notes = convert_channels(chans, tab.driver_cls, start_number=first_free_channel(tab.channels))
-        if not messagebox.askyesno("Import CSV", f"Place {len(conv)} channels starting at channel {conv[0].number if conv else '-'}?\n\n"
-                                   + "\n".join(notes[:12])):
-            return
-        tab.channels = merge(tab.channels, conv, tab.driver_cls.CHANNELS)
-        tab.dirty = True
-        tab.refresh()
-        self._retitle()
-
-    def _target_numbers(self, tab: RadioTab) -> list[int]:
-        """Selected channel numbers, or every used channel when nothing is selected."""
-        sel = tab.selected_numbers()
-        return sel or [i + 1 for i, c in enumerate(tab.channels) if c is not None]
-
-    def do_edit(self):
-        tab = self.current_tab()
-        if tab:
-            tab.edit_selected()
-
-    def do_clear(self):
-        tab = self.current_tab()
-        if tab is None:
-            return
-        nums = tab.selected_numbers()
-        if not nums:
-            return messagebox.showinfo("Clear", "Select the channels to clear first.")
-        if messagebox.askyesno("Clear channels", f"Clear channels {nums[:20]}{'…' if len(nums) > 20 else ''}?"):
-            tab.clear_selected()
-
-    def do_bulk(self):
-        tab = self.current_tab()
-        if tab is None:
-            return messagebox.showinfo("Bulk edit", "Read or open a radio first.")
-        nums = self._target_numbers(tab)
-        BulkEditDialog(self, tab, nums, on_done=lambda: (self._retitle(), self.status.set(
-            f"Changed {len(nums)} channels. Press Write radio to send them to the radio.")))
-
-    def do_move(self):
-        tab = self.current_tab()
-        if tab is None:
-            return
-        nums = tab.selected_numbers()
-        if not nums:
-            return messagebox.showinfo("Move", "Select the channels to move first.")
-        MoveDialog(self, tab, nums, on_done=lambda: (self._retitle(), self.status.set("Channels moved.")))
-
-    def do_copy(self):
-        src = self.current_tab()
-        others = [t for t in self.tabs() if t is not src]
-        if src is None or not others:
-            return messagebox.showinfo("Copy channels", "Open two radios (e.g. read the BF-888SD, then read the "
-                                                        "M-13 Pro). Select the source tab, then use Copy.")
-        CopyDialog(self, src, others, on_done=lambda: (self._retitle(), self.status.set("Channels copied. "
-                                                       "Select the target tab and press Write radio.")))
-
-
-class BulkEditDialog(Toplevel):
-    """Change scan, power, bandwidth, tones, TX inhibit or names on many channels at once."""
-
-    KEEP = "(keep)"
-
-    def __init__(self, master: App, tab: RadioTab, numbers: list[int], on_done):
-        super().__init__(master)
-        theme.paint(self)
-        self.title("Bulk edit")
-        self.resizable(False, False)
-        self.tab, self.numbers, self.on_done = tab, numbers, on_done
-        cls = tab.driver_cls
-        f = ttk.Frame(self, padding=12)
-        f.grid(sticky="nsew")
-        rng = f"{numbers[0]}..{numbers[-1]}" if numbers else "-"
-        ttk.Label(f, text=f"Applies to {len(numbers)} channels ({rng}) on {cls.MODEL}.\n"
-                          "Fields left at (keep) are not changed.", justify="left").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
-        self.v = {}
-        rows = [
-            ("Scan", "skip", [self.KEEP, "Include in scan", "Skip in scan"]),
-            ("Power", "power", [self.KEEP] + cls.POWER_LEVELS),
-            ("Bandwidth", "narrow", [self.KEEP, "FM", "NFM"]),
-            ("TX inhibit", "tx_inhibit", [self.KEEP, "Transmit allowed", "Receive only"]),
-        ]
-        r = 1
-        for label, key, values in rows:
-            ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=2)
-            self.v[key] = StringVar(value=self.KEEP)
-            ttk.Combobox(f, textvariable=self.v[key], values=values, state="readonly", width=20).grid(row=r, column=1, sticky="w", pady=2)
-            r += 1
-        for label, key in (("RX tone (67.0, D023N, 'none', or keep)", "rx_tone"), ("TX tone", "tx_tone")):
-            ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=2)
-            self.v[key] = StringVar(value=self.KEEP)
-            ttk.Entry(f, textvariable=self.v[key], width=22).grid(row=r, column=1, sticky="w", pady=2)
-            r += 1
-        if cls.NAME_LENGTH:
-            ttk.Label(f, text="Rename with prefix + number (blank = keep)").grid(row=r, column=0, sticky="w", pady=2)
-            self.v["name_prefix"] = StringVar(value="")
-            ttk.Entry(f, textvariable=self.v["name_prefix"], width=22).grid(row=r, column=1, sticky="w", pady=2)
-            r += 1
-        bar = ttk.Frame(f)
-        bar.grid(row=r, column=0, columnspan=2, sticky="e", pady=(10, 0))
-        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="left", padx=4)
-        ttk.Button(bar, text="Apply", command=self.apply).pack(side="left", padx=4)
-        self.grab_set()
-
-    def apply(self):
-        kw = {}
-
-        def g(k):
-            return self.v[k].get()
-
-        if g("skip") != self.KEEP:
-            kw["skip"] = g("skip") == "Skip in scan"
-        if g("power") != self.KEEP:
-            kw["power"] = g("power")
-        if g("narrow") != self.KEEP:
-            kw["narrow"] = g("narrow") == "NFM"
-        if g("tx_inhibit") != self.KEEP:
-            kw["tx_inhibit"] = g("tx_inhibit") == "Receive only"
-        try:
-            for key in ("rx_tone", "tx_tone"):
-                txt = g(key).strip()
-                if txt and txt != self.KEEP:
-                    kw[key] = Tone.parse(txt)  # 'none' -> None
-            if "name_prefix" in self.v and g("name_prefix").strip():
-                kw["name_prefix"] = g("name_prefix").strip()[: self.tab.driver_cls.NAME_LENGTH - 2]
-        except ValueError as e:
-            return messagebox.showerror("Bulk edit", f"Bad tone: {e}", parent=self)
-        if not kw:
-            return self.destroy()
-        self.tab.channels = bulk_edit(self.tab.channels, self.numbers, **kw)
-        self.tab.dirty = True
-        self.tab.refresh()
-        self.on_done()
-        self.destroy()
-
-
-class MoveDialog(Toplevel):
-    def __init__(self, master: App, tab: RadioTab, numbers: list[int], on_done):
-        super().__init__(master)
-        theme.paint(self)
-        self.title("Move channels")
-        self.resizable(False, False)
-        self.tab, self.numbers, self.on_done = tab, sorted(numbers), on_done
-        f = ttk.Frame(self, padding=12)
-        f.grid(sticky="nsew")
-        ttk.Label(f, text=f"Move {len(self.numbers)} selected channels ({self.numbers[0]}..{self.numbers[-1]}) so that "
-                          f"channel {self.numbers[0]} becomes:").grid(row=0, column=0, sticky="w")
-        self.start = StringVar(value=str(self.numbers[0]))
-        ttk.Entry(f, textvariable=self.start, width=8).grid(row=0, column=1, sticky="w", padx=6)
-        self.info = StringVar(value="The old slots are emptied. Channels already at the destination are overwritten.")
-        ttk.Label(f, textvariable=self.info, wraplength=420, justify="left").grid(row=1, column=0, columnspan=2, sticky="w", pady=8)
-        bar = ttk.Frame(f)
-        bar.grid(row=2, column=0, columnspan=2, sticky="e")
-        ttk.Button(bar, text="Preview", command=self.preview).pack(side="left", padx=4)
-        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="left", padx=4)
-        ttk.Button(bar, text="Move", command=self.apply).pack(side="left", padx=4)
-        self.grab_set()
-
-    def _run(self):
-        return move_channels(self.tab.channels, self.numbers, int(self.start.get()), self.tab.driver_cls.CHANNELS)
-
-    def preview(self):
-        try:
-            _, notes = self._run()
-        except ValueError as e:
-            return self.info.set(str(e))
-        self.info.set("\n".join(notes) if notes else "No conflicts: nothing will be overwritten.")
-
-    def apply(self):
-        try:
-            chans, notes = self._run()
-        except ValueError as e:
-            return messagebox.showerror("Move", str(e), parent=self)
-        if notes and notes != [messages.nothing_to_move()]:   # something is replaced or left out
-            if not messagebox.askyesno("Move", "\n".join(notes) + "\n\nContinue?", parent=self):
-                return
-        self.tab.channels = chans
-        self.tab.dirty = True
-        self.tab.refresh()
-        self.on_done()
-        self.destroy()
-
-
-class ChirpLibraryDialog(Toplevel):
-    """Show the embedded CHIRP library, check upstream, install with self-check, roll back."""
-
-    def __init__(self, master: App):
-        super().__init__(master)
-        theme.paint(self)
-        self.title("CHIRP driver library")
-        self.app = master
-        f = ttk.Frame(self, padding=12)
-        f.grid(sticky="nsew")
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(0, weight=1)
-        self.summary = StringVar(value="")
-        ttk.Label(f, textvariable=self.summary, justify="left", wraplength=560).grid(row=0, column=0, columnspan=4, sticky="w")
-        from tkinter import Text
-        self.log = Text(f, height=14, width=80, state="disabled")
-        self.log.grid(row=1, column=0, columnspan=4, sticky="nsew", pady=8)
-        f.rowconfigure(1, weight=1)
-        self.b_check = ttk.Button(f, text="Check for updates", command=self.check)
-        self.b_update = ttk.Button(f, text="Install update", command=self.install, state="disabled")
-        self.b_back = ttk.Button(f, text="Roll back", command=self.rollback, state="disabled")
-        for i, b in enumerate((self.b_check, self.b_update, self.b_back)):
-            b.grid(row=2, column=i, sticky="w", padx=4)
-        ttk.Button(f, text="Close", command=self.destroy).grid(row=2, column=3, sticky="e")
-        self.info = None
-        self.refresh_summary()
-
-    def say(self, line: str):
-        self.log.configure(state="normal")
-        self.log.insert("end", line + "\n")
-        self.log.see("end")
-        self.log.configure(state="disabled")
-        self.update_idletasks()
-
-    def refresh_summary(self):
-        if not chirp_installed():
-            self.summary.set("CHIRP's library is not installed in this Python. Run:\n"
-                             "python -m pip install \"chirp @ git+https://github.com/kk7ds/chirp.git\"")
-            return
-        from .. import chirp_bridge, chirp_update
-        v = chirp_bridge.version_info()
-        st = chirp_update.load_state()
-        self.summary.set(f"Installed: {v.get('radios', '?')} radios, commit {str(v.get('commit', '?'))[:10]}"
-                         + (f", verified {st['verified_at'][:10]}" if st.get("verified_at") else "")
-                         + ". Native drivers always take priority over CHIRP's for the same radio.")
-        self.b_back.state(["!disabled"] if st.get("previous_commit") else ["disabled"])
-
-    def _bg(self, fn, done):
-        def worker():
-            try:
-                r = fn()
-            except Exception as e:  # noqa: BLE001
-                r = e
-            self.after(0, lambda: done(r))
-        threading.Thread(target=worker, daemon=True).start()
-
-    def check(self):
-        from .. import chirp_update
-        self.say("Asking chirpmyradio.com and GitHub…")
-        self.b_check.state(["disabled"])
-
-        def done(r):
-            self.b_check.state(["!disabled"])
-            if isinstance(r, Exception):
-                return self.say(f"check failed: {r}")
-            self.info = r
-            t = r.get("target") or {}
-            self.say(f"CHIRP's published build: {r.get('official_latest') or 'unknown'}")
-            self.say(f"Matching commit: {str(t.get('sha', '?'))[:10]} ({t.get('date', '?')})")
-            self.say(f"Installed commit: {str(r.get('installed_commit', '?'))[:10]}")
-            if r.get("update_available"):
-                self.say("An update is available. Install runs a self-check and rolls back on failure.")
-                self.b_update.state(["!disabled"])
-            else:
-                self.say("You are up to date.")
-
-        self._bg(chirp_update.check, done)
-
-    def install(self):
-        from .. import chirp_update
-        if not self.info or not self.info.get("target"):
-            return
-        sha = self.info["target"]["sha"]
-        self.b_update.state(["disabled"])
-        self.say(f"Installing {sha[:10]} (this downloads CHIRP's source, about a minute)…")
-
-        def done(r):
-            if isinstance(r, Exception):
-                return self.say(f"update failed: {r}")
-            if r.get("ok"):
-                self.say(f"Installed and verified {r['commit'][:10]}. Restart the app to use the new drivers.")
-            else:
-                self.say("Self-check failed: " + "; ".join(r.get("problems", [])[:5]))
-                self.say(f"Rolled back to {str(r.get('rolled_back_to'))[:10]}.")
-            self.refresh_summary()
-
-        self._bg(lambda: chirp_update.update(sha, log=lambda s: self.after(0, self.say, s)), done)
-
-    def rollback(self):
-        from .. import chirp_update
-        self.say("Rolling back to the previous commit…")
-
-        def done(r):
-            self.say(f"rollback failed: {r}" if isinstance(r, Exception) else f"Rolled back to {str(r)[:10]}. Restart the app.")
-            self.refresh_summary()
-
-        self._bg(lambda: chirp_update.rollback(log=lambda s: self.after(0, self.say, s)), done)
-
-
-class CopyDialog(Toplevel):
-    def __init__(self, master: App, src: RadioTab, targets: list[RadioTab], on_done):
-        super().__init__(master)
-        theme.paint(self)
-        self.title("Copy channels")
-        self.src, self.targets, self.on_done = src, targets, on_done
-        f = ttk.Frame(self, padding=12)
-        f.grid(sticky="nsew")
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(0, weight=1)
-        sel = src.selected_numbers()
-        self.source_channels = [src.channels[n - 1] for n in sel] if len(sel) > 1 else src.channels
-        ttk.Label(f, text=f"From {src.driver_cls.MODEL}: {sum(1 for c in self.source_channels if c)} channels"
-                          + (" (selection)" if len(sel) > 1 else " (all)")).grid(row=0, column=0, columnspan=2, sticky="w")
-        ttk.Label(f, text="To").grid(row=1, column=0, sticky="w", pady=4)
-        self.target = StringVar(value=targets[0].driver_cls.MODEL)
-        ttk.Combobox(f, textvariable=self.target, values=[t.driver_cls.MODEL for t in targets], state="readonly",
-                     width=34).grid(row=1, column=1, sticky="w")
-        ttk.Label(f, text="Start at channel").grid(row=2, column=0, sticky="w", pady=4)
-        self.start = StringVar(value=str(first_free_channel(targets[0].channels)))
-        ttk.Entry(f, textvariable=self.start, width=8).grid(row=2, column=1, sticky="w")
-        ttk.Label(f, text="Name prefix (for radios with names)").grid(row=3, column=0, sticky="w", pady=4)
-        self.prefix = StringVar(value=src.driver_cls.MODEL.split()[0].replace("BF-", "") + "-")
-        ttk.Entry(f, textvariable=self.prefix, width=14).grid(row=3, column=1, sticky="w")
-        self.preview = ttk.Treeview(f, columns=("n",), show="headings", height=8)
-        self.preview.heading("n", text="What will happen")
-        self.preview.column("n", width=560)
-        self.preview.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=8)
-        f.rowconfigure(4, weight=1)
-        bar = ttk.Frame(f)
-        bar.grid(row=5, column=0, columnspan=2, sticky="e")
-        ttk.Button(bar, text="Preview", command=self.update_preview).pack(side="left", padx=4)
-        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="left", padx=4)
-        ttk.Button(bar, text="Copy", command=self.apply).pack(side="left", padx=4)
-        self.update_preview()
-        self.grab_set()
-
-    def _target(self) -> RadioTab:
-        return next(t for t in self.targets if t.driver_cls.MODEL == self.target.get())
-
-    def _convert(self):
-        t = self._target()
-        start = int(self.start.get() or 1)
-        return t, convert_channels(self.source_channels, t.driver_cls, start, self.prefix.get())
-
-    def update_preview(self):
-        self.preview.delete(*self.preview.get_children())
-        try:
-            t, (conv, notes) = self._convert()
-        except ValueError as e:
-            self.preview.insert("", "end", values=(f"error: {e}",))
-            return
-        if conv:
-            self.preview.insert("", "end", values=(f"{len(conv)} channels -> {t.driver_cls.MODEL} channels "
-                                                   f"{conv[0].number}..{conv[-1].number}",))
-        overwritten = [c.number for c in conv if t.channels[c.number - 1] is not None]
-        if overwritten:
-            self.preview.insert("", "end", values=(f"WARNING: overwrites existing channels {overwritten}",))
-        for n in notes:
-            self.preview.insert("", "end", values=(n,))
-
-    def apply(self):
-        try:
-            t, (conv, _) = self._convert()
-        except ValueError as e:
-            return messagebox.showerror("Copy", str(e), parent=self)
-        t.channels = merge(t.channels, conv, t.driver_cls.CHANNELS)
-        t.dirty = True
-        t.refresh()
-        self.on_done()
-        self.destroy()
-
-
-def main(argv=None):
+def main(argv=None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     app = App()
-    if "--selftest" in argv:  # open fixtures and close: used by the automated check
-        from ..paths import FIXTURES as fx
-        from ..drivers.baofeng_888sd import Baofeng888SD
-        from ..drivers.baofeng_uv17pro import BaofengM13Pro
-        app.add_tab(RadioTab(app.nb, Baofeng888SD, RadioImage("BF-888SD", (fx / "bf888sd_factory.bin").read_bytes())))
-        app.add_tab(RadioTab(app.nb, BaofengM13Pro, RadioImage("M-13", chirp_img.read(fx / "m13pro_chirp_5rm.img")[0])))
+    if "--selftest" in argv:   # build the window, read the lists and close: used by the automated check
         app.update()
-        tabs = app.tabs()
-        print("selftest tabs:", [t.title() for t in tabs], "rows:", [len(t.tree.get_children()) for t in tabs])
+        print("selftest window:", app.title(), APP_VERSION, "| radios:", len(app.radios), "| plans:", len(api.call("plans")),
+              "| icon:", app.icon_set)
         app.after(300, app.destroy)
+    else:
+        files = [a for a in argv if not a.startswith("--") and Path(a).is_file()]
+        if files:   # a .walkie, .walkieplan, .bin or .img handed to the app
+            app.after(200, lambda: app.open_path(files[0]))
     app.mainloop()
 
 

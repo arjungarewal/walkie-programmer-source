@@ -5,9 +5,14 @@ so their own background matches; ttk widgets pick the styles up automatically.
 """
 from __future__ import annotations
 
+import sys
 import tkinter as tk
 import tkinter.font as tkfont
+from pathlib import Path
 from tkinter import ttk
+
+ICON = Path(__file__).with_name("app.ico")   # the MudddMafia badge; made by packaging/make_icon.py
+APP_ID = "MudddMafia.WalkieProgrammer"
 
 PALETTE = {
     "bg": "#0b0f14",        # window background
@@ -25,6 +30,25 @@ PALETTE = {
 }
 
 MONO_CANDIDATES = ["Cascadia Mono", "Cascadia Code", "JetBrains Mono", "Fira Code", "Consolas", "Lucida Console", "Courier New"]
+
+
+def apply_icon(root: tk.Tk) -> bool:
+    """Put the badge on the title bar and the taskbar of this window and every window opened from it.
+
+    The app runs inside pythonw.exe, so without its own application id Windows groups it under Python's
+    taskbar button and shows Python's icon there. Returns False where the icon cannot be set (not Windows)."""
+    if sys.platform != "win32" or not ICON.exists():
+        return False
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except (AttributeError, OSError):
+        pass  # the title bar icon below still works
+    try:
+        root.iconbitmap(default=str(ICON))
+    except tk.TclError:
+        return False
+    return True
 
 
 def mono_family() -> str:
@@ -82,6 +106,24 @@ def apply(root: tk.Tk) -> dict:
     s.configure("Accent.TLabel", foreground=p["accent"])
     s.configure("Title.TLabel", foreground=p["accent2"], font=(mono, 13, "bold"), background=p["bg"])
     s.configure("Status.TLabel", background=p["bg"], foreground=p["accent"], font=(mono, 10))
+    s.configure("StatusError.TLabel", background=p["bg"], foreground=p["danger"], font=(mono, 10))
+    s.configure("Warn.TLabel", foreground=p["warn"])
+    s.configure("Danger.TLabel", foreground=p["danger"])
+    s.configure("Heading.TLabel", foreground=p["accent2"], font=(mono, 10, "bold"))
+    s.configure("Big.TLabel", foreground=p["text"], font=(mono, 13, "bold"))
+    s.configure("Link.TLabel", foreground=p["accent2"], font=(mono, 10, "underline"))
+    s.configure("Card.TFrame", background=p["field"])
+    s.configure("Card.TLabel", background=p["field"], foreground=p["text"])
+    s.configure("CardName.TLabel", background=p["field"], foreground=p["accent"], font=(mono, 10, "bold"))
+    s.configure("CardDim.TLabel", background=p["field"], foreground=p["dim"])
+    s.configure("CardWarn.TLabel", background=p["field"], foreground=p["warn"])
+    s.configure("CardSel.TFrame", background=p["border"])
+    s.configure("CardSel.TLabel", background=p["border"], foreground=p["text"])
+    s.configure("CardSelName.TLabel", background=p["border"], foreground=p["accent"], font=(mono, 10, "bold"))
+    s.configure("CardSelDim.TLabel", background=p["border"], foreground=p["text"])
+    s.configure("CardSelWarn.TLabel", background=p["border"], foreground=p["warn"])
+    s.configure("TRadiobutton", background=p["panel"], foreground=p["text"], indicatorcolor=p["field"])
+    s.map("TRadiobutton", indicatorcolor=[("selected", p["accent"])], background=[("active", p["panel"])])
     s.configure("TLabelframe", background=p["panel"], bordercolor=p["border"])
     s.configure("TLabelframe.Label", background=p["panel"], foreground=p["accent2"])
     s.configure("TSeparator", background=p["border"])
@@ -94,13 +136,17 @@ def apply(root: tk.Tk) -> dict:
           bordercolor=[("disabled", p["border"])])
     s.configure("Danger.TButton", foreground=p["danger"], bordercolor=p["danger"])
     s.map("Danger.TButton", background=[("active", p["danger"])], foreground=[("active", "#1a0509")])
+    s.configure("Primary.TButton", background=p["accent"], foreground=p["sel_fg"], font=(mono, 11, "bold"), padding=(12, 7))
+    s.map("Primary.TButton", background=[("active", p["accent2"]), ("disabled", p["panel"])],
+          foreground=[("active", p["sel_fg"]), ("disabled", p["dim"])])
     s.configure("Quiet.TButton", foreground=p["text"], bordercolor=p["border"], lightcolor=p["border"], darkcolor=p["border"])
     s.map("Quiet.TButton", background=[("active", p["border"])], foreground=[("active", p["accent"])],
           bordercolor=[("active", p["accent"])])
 
     s.configure("TEntry", fieldbackground=p["field"], foreground=p["text"], bordercolor=p["border"],
                 lightcolor=p["border"], darkcolor=p["border"], insertcolor=p["accent"], padding=3)
-    s.map("TEntry", bordercolor=[("focus", p["accent"])], lightcolor=[("focus", p["accent"])])
+    s.map("TEntry", bordercolor=[("focus", p["accent"])], lightcolor=[("focus", p["accent"])],
+          foreground=[("disabled", p["dim"])], fieldbackground=[("disabled", p["panel"])])
     s.configure("TCombobox", fieldbackground=p["field"], background=p["panel"], foreground=p["text"],
                 bordercolor=p["border"], arrowcolor=p["accent"], padding=3, arrowsize=14)
     s.map("TCombobox", fieldbackground=[("readonly", p["field"])], foreground=[("readonly", p["text"])],
@@ -143,3 +189,4 @@ def stripe(tree: ttk.Treeview) -> None:
     tree.tag_configure("even", background=PALETTE["field"])
     tree.tag_configure("odd", background=PALETTE["field2"])
     tree.tag_configure("empty", foreground=PALETTE["dim"])
+    tree.tag_configure("drop", background=PALETTE["accent2"], foreground=PALETTE["sel_fg"])

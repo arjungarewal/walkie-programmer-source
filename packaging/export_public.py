@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PUBLISH = [
     "walkie_programmer/", "android/", "lib/chirp-android/", "tests/", "packaging/", "docs/guide/",
     "video/copy-a-radio/assets/screens/",      # the app screens the guide is made from
+    "docs/windows.png",                        # the README's picture of the Windows app
     "docs/ANDROID.md", "README.md", "LICENSE", "THIRD-PARTY.md", ".gitignore", "pytest.ini", "requirements-dev.txt",
     "setup.cfg", "chirp_state.json",
 ]
